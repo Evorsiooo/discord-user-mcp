@@ -93,7 +93,7 @@ export function createServer(discord: DiscordClient): McpServer {
     {
       title: "List server channels",
       description:
-        "List the text, announcement, forum and media channels of one server, with id, name, type and category, in sidebar order. Forum and media channels hold posts (threads): use list_threads on them, then read_messages on a thread id. Use list_guilds to find guild_id.",
+        "List the text, announcement, forum and media channels of one server, with id, name, type and category, in sidebar order. Any of them can have threads (forum and media channels are made of posts): use list_threads on a channel, then read_messages on a thread id. Use list_guilds to find guild_id.",
       inputSchema: { guild_id: snowflake("Server (guild) id") },
       annotations: READ_ONLY,
     },
@@ -170,32 +170,32 @@ export function createServer(discord: DiscordClient): McpServer {
   server.registerTool(
     "list_threads",
     {
-      title: "List forum posts",
+      title: "List threads",
       description:
-        `List the posts (threads) of a forum or media channel, most recently active first, archived ones included. Each has thread_id, name, tags, activity times, message count and a preview of the first post. Read a post with read_messages using its thread_id; the first message is the post itself. ${UNTRUSTED_NOTE}`,
+        `List the threads of a channel, active and archived (old) ones together, most recently active first. Works on forum and media channels (posts) and on ordinary text and announcement channels (threads started from messages). Each has thread_id, name, tags, times, message count, archived/locked flags and a preview of the first message. Read a thread with read_messages using its thread_id. Set archived_only to see only old, archived threads. ${UNTRUSTED_NOTE}`,
       inputSchema: {
-        channel_id: snowflake("Forum or media channel id (see list_channels)"),
-        limit: z.number().int().min(1).max(100).default(25).describe("Posts to return (default 25, max 100)"),
-        offset: z.number().int().min(0).max(5000).default(0).describe("Skip this many posts, to page further (default 0)"),
+        channel_id: snowflake("Channel id (see list_channels)"),
+        limit: z.number().int().min(1).max(100).default(25).describe("Threads to return (default 25, max 100)"),
+        offset: z.number().int().min(0).max(5000).default(0).describe("Skip this many threads, to page further (default 0)"),
+        archived_only: z.boolean().default(false).describe("Only archived (old) threads (default false: active and archived)"),
       },
       annotations: READ_ONLY,
     },
-    ({ channel_id, limit, offset }) =>
+    ({ channel_id, limit, offset, archived_only }) =>
       run(async () => {
         const channel = await discord.getChannel(channel_id);
-        if (channel.type !== 15 && channel.type !== 16) {
-          return failure(
-            `Channel ${channel_id} is not a forum or media channel (type ${channel.type}). Use read_messages for ordinary channels.`,
-          );
+        if (![0, 5, 15, 16].includes(channel.type)) {
+          return failure(`Channel ${channel_id} (type ${channel.type}) cannot have threads. Use a text, announcement, forum or media channel.`);
         }
-        const { threads, firstMessages, hasMore, totalResults } = await discord.searchThreads(channel, { limit, offset });
-        if (threads.length === 0) return text(offset > 0 ? "No more posts." : `No posts in ${channel.name ?? channel_id}.`);
+        const { threads, firstMessages, hasMore, totalResults } = await discord.searchThreads(channel, { limit, offset, archivedOnly: archived_only });
+        const kind = channel.type === 15 || channel.type === 16 ? "posts" : "threads";
+        if (threads.length === 0) return text(offset > 0 ? `No more ${kind}.` : `No ${archived_only ? "archived " : ""}${kind} in ${channel.name ?? channel_id}.`);
         const tagNames = new Map((channel.available_tags ?? []).map((t) => [t.id, t.name]));
         const firstById = new Map(firstMessages.map((m) => [m.channel_id, m]));
         const lines = threads.map((t) => JSON.stringify(formatThread(t, tagNames, firstById.get(t.id))));
         const total = totalResults !== undefined ? ` of ${totalResults}` : "";
-        const more = hasMore ? `\n(more posts available: call again with offset ${offset + threads.length})` : "";
-        return text(`forum ${channel.name ?? channel_id}, posts ${offset + 1}-${offset + threads.length}${total}, most recently active first:\n${lines.join("\n")}${more}`);
+        const more = hasMore ? `\n(more ${kind} available: call again with offset ${offset + threads.length})` : "";
+        return text(`${channel.name ?? channel_id}, ${kind} ${offset + 1}-${offset + threads.length}${total}, most recently active first:\n${lines.join("\n")}${more}`);
       }),
   );
 

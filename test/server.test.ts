@@ -283,10 +283,10 @@ describe("forum channels", () => {
   });
 
   it("refuses ordinary channels and hints at list_threads for forums", async () => {
-    const plain = fakeDiscord(() => json({ id: CHANNEL, type: 0, name: "chat" }));
-    const notForum = await callTool(plain.client, "list_threads", { channel_id: CHANNEL });
-    expect(notForum.isError).toBe(true);
-    expect(notForum.content[0]!.text).toContain("not a forum");
+    const voice = fakeDiscord(() => json({ id: CHANNEL, type: 2, name: "voice" }));
+    const notThreaded = await callTool(voice.client, "list_threads", { channel_id: CHANNEL });
+    expect(notThreaded.isError).toBe(true);
+    expect(notThreaded.content[0]!.text).toContain("cannot have threads");
 
     const forum = fakeDiscord((c) => (c.url.includes("/messages") ? json([]) : json({ id: FORUM, type: 15, name: "help-posts" })));
     const read = await callTool(forum.client, "read_messages", { channel_id: FORUM });
@@ -438,5 +438,47 @@ describe("embeds", () => {
     const { client } = fakeDiscord(() => json(forwarded));
     const single = JSON.parse((await callTool(client, "get_message", { channel_id: CHANNEL, message_id: MESSAGE })).content[0]!.text);
     expect(single.forwarded.embeds).toEqual([{ title: "Inside" }]);
+  });
+});
+
+describe("threads in text channels", () => {
+  const thread = (id: string, name: string, archived: boolean) => ({
+    id,
+    type: 11,
+    name,
+    parent_id: CHANNEL,
+    message_count: 3,
+    last_message_id: id,
+    thread_metadata: { archived, create_timestamp: "2026-10-01T00:00:00+00:00" },
+  });
+
+  it("lists active and archived threads of a text channel, and can filter to archived", async () => {
+    const { client, calls } = fakeDiscord((c) =>
+      c.url.includes("/threads/search")
+        ? json({ threads: [thread("700000000000000002", "New thread", false), thread("700000000000000001", "Old thread", true)], first_messages: [], has_more: false, total_results: 2 })
+        : json({ id: CHANNEL, type: 0, name: "general", guild_id: "800000000000000001" }),
+    );
+    const all = await callTool(client, "list_threads", { channel_id: CHANNEL });
+    const [header, ...lines] = all.content[0]!.text.split("\n");
+    expect(header).toContain("threads 1-2 of 2");
+    expect(lines.map((l) => JSON.parse(l).name)).toEqual(["New thread", "Old thread"]);
+    expect(JSON.parse(lines[1]!).archived).toBe(true);
+    expect(calls[1]!.url).not.toContain("archived=");
+
+    await callTool(client, "list_threads", { channel_id: CHANNEL, archived_only: true });
+    expect(calls[3]!.url).toContain("archived=true");
+  });
+
+  it("falls back to active plus archived lists when search is refused", async () => {
+    const { client } = fakeDiscord((c) => {
+      if (c.url.includes("/threads/search")) return json({ code: 0, message: "403: Forbidden" }, 403);
+      if (c.url.includes("/threads/active")) return json({ threads: [thread("700000000000000002", "Active one", false), { ...thread("9", "Elsewhere", false), parent_id: "1" }] });
+      if (c.url.includes("/threads/archived/public")) return json({ threads: [thread("700000000000000001", "Archived one", true)], has_more: false });
+      return json({ id: CHANNEL, type: 0, name: "general", guild_id: "800000000000000001" });
+    });
+    const text = (await callTool(client, "list_threads", { channel_id: CHANNEL })).content[0]!.text;
+    expect(text).toContain("Active one");
+    expect(text).toContain("Archived one");
+    expect(text).not.toContain("Elsewhere");
   });
 });
