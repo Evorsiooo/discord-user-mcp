@@ -2,6 +2,7 @@
 
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import type { NotifierApi } from "./notify/api";
 import { DiscordClient, DiscordError, ImageTooLarge, type Channel, type Component, type Message } from "./discord";
 import {
   checkAuthor,
@@ -146,8 +147,8 @@ async function describeOutcome(discord: DiscordClient, channel: Channel, before:
 
 const INTERACTION_ANNOTATIONS = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } as const;
 
-export function createServer(discord: DiscordClient): McpServer {
-  const server = new McpServer({ name: "discord-user-mcp", version: "1.3.0" });
+export function createServer(discord: DiscordClient, notifier?: NotifierApi): McpServer {
+  const server = new McpServer({ name: "discord-user-mcp", version: "1.4.0" });
 
   server.registerTool(
     "list_guilds",
@@ -213,14 +214,16 @@ export function createServer(discord: DiscordClient): McpServer {
         channel_id: snowflake("Channel id (server channel or DM channel)"),
         limit: z.number().int().min(1).max(100).default(25).describe("Number of messages (default 25, max 100)"),
         before: snowflake("Only return messages older than this message id").optional(),
+        after: snowflake("Only return messages newer than this message id (the oldest ones after it)").optional(),
       },
       annotations: READ_ONLY,
     },
-    ({ channel_id, limit, before }) =>
+    ({ channel_id, limit, before, after }) =>
       run(async () => {
+        if (before && after) return failure("Pass either before or after, not both.");
         let messages;
         try {
-          messages = await discord.listMessages(channel_id, { limit, before });
+          messages = await discord.listMessages(channel_id, { limit, before, after });
         } catch (error) {
           if (error instanceof DiscordError && error.code === 50024) {
             return failure(`${error.message} If this is a forum or media channel, call list_threads on it, then read_messages with a thread id.`);
@@ -498,5 +501,99 @@ export function createServer(discord: DiscordClient): McpServer {
       }),
   );
 
+  if (notifier) registerNotificationTools(server, notifier);
+
   return server;
+}
+
+const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true } as const;
+
+/** Tools that edit the watch list. Nothing is watched until `watch` is called. */
+function registerNotificationTools(server: McpServer, notifier: NotifierApi): void {
+  server.registerTool(
+    "list_watches",
+    {
+      title: "List notification watches",
+      description:
+        "Show what is being watched for new Discord activity (empty by default), each watch's settings and pending counts, the daily notification budget, and whether the notification routine works. New activity starts a Claude task through a routine.",
+      inputSchema: {},
+      annotations: { ...READ_ONLY, openWorldHint: false },
+    },
+    () => run(async () => text(JSON.stringify(await notifier.status(), null, 1))),
+  );
+
+  server.registerTool(
+    "watch",
+    {
+      title: "Watch for new Discord messages",
+      description:
+        "Start (or change) watching a channel, DM or whole server for new messages, so that a new Claude task is started when something arrives. Only messages sent after this call count. kind 'channel' takes a channel or thread id, 'dm' a DM channel id (see list_dms), 'server' a server id (all its text channels). mode 'instant' notifies once activity has been quiet for quiet_minutes (so a burst of messages is one notification); mode 'digest' notifies every digest_every_minutes with everything since the last one. Notifications from all due watches are grouped into one task. Your own messages never count. Fields you leave out keep their current value when the watch already exists.",
+      inputSchema: {
+        kind: z.enum(["channel", "dm", "server"]),
+        id: snowflake("Channel, DM channel or server id"),
+        check_every_minutes: z.number().min(5).max(1440).optional().describe("How often to look for new messages, 5 to 1440 minutes (default: the global default, 30)"),
+        mode: z.enum(["instant", "digest"]).optional().describe("instant (default) or digest"),
+        quiet_minutes: z.number().min(0).max(240).optional().describe("instant mode: wait until no new message for this long before notifying (default 0)"),
+        digest_every_minutes: z.number().min(5).max(1440).optional().describe("digest mode: grouped notification interval (default 60)"),
+        mentions_only: z.boolean().optional().describe("Only count messages that mention this account or reply to it (ignored for DMs, where every message counts)"),
+        ignore_bots: z.boolean().optional().describe("Skip messages from bots and webhooks"),
+        max_per_day: z.number().int().min(1).max(50).optional().describe("Most notifications this watch may cause per UTC day (default 10)"),
+      },
+      annotations: WRITE,
+    },
+    (input) => run(async () => text(JSON.stringify(await notifier.addWatch(input), null, 1))),
+  );
+
+  server.registerTool(
+    "unwatch",
+    {
+      title: "Stop watching",
+      description: "Remove a watch by its watch_id (see list_watches). Its pending messages are dropped.",
+      inputSchema: { watch_id: z.number().int().min(1) },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    ({ watch_id }) => run(async () => text((await notifier.removeWatch(watch_id)) ? `Watch ${watch_id} removed.` : `No watch with id ${watch_id}.`)),
+  );
+
+  server.registerTool(
+    "snooze",
+    {
+      title: "Snooze notifications",
+      description: "Pause notifications for one watch (watch_id) or all of them for a number of minutes, up to a week. Activity during the snooze is skipped, not saved for later. Pass 0 minutes to end a snooze.",
+      inputSchema: { minutes: z.number().int().min(0).max(10080), watch_id: z.number().int().min(1).optional() },
+      annotations: WRITE,
+    },
+    ({ minutes, watch_id }) =>
+      run(async () => {
+        const n = await notifier.snooze(minutes, watch_id);
+        return text(minutes === 0 ? `Snooze ended on ${n} watch(es).` : `Snoozed ${n} watch(es) for ${minutes} minutes.`);
+      }),
+  );
+
+  server.registerTool(
+    "set_notification_defaults",
+    {
+      title: "Notification settings",
+      description:
+        "Change the global defaults: default_check_minutes (5 to 1440) for new watches, daily_cap (1 to 100) total notifications per UTC day, or resume=true to restart notifications after they paused themselves following repeated routine failures.",
+      inputSchema: {
+        default_check_minutes: z.number().min(5).max(1440).optional(),
+        daily_cap: z.number().int().min(1).max(100).optional(),
+        resume: z.boolean().optional(),
+      },
+      annotations: WRITE,
+    },
+    (input) => run(async () => text(JSON.stringify(await notifier.configure(input), null, 1))),
+  );
+
+  server.registerTool(
+    "test_notification",
+    {
+      title: "Send a test notification",
+      description: "Start the notification routine once with a harmless test message, to check the setup. This starts a new Claude task.",
+      inputSchema: {},
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    () => run(async () => text(await notifier.testFire())),
+  );
 }
