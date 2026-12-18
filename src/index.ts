@@ -27,7 +27,10 @@ export default {
 
     const discord = new DiscordClient({ token: env.DISCORD_USER_TOKEN });
     // corsOptions: false sends no Access-Control-* headers: only Claude's cloud calls this, never a browser.
-    const handler = createMcpHandler(() => createServer(discord, notifierStub(env)), { route: ROUTE, corsOptions: false });
+    const handler = createMcpHandler(() => (() => {
+      const stub = notifierStub(env);
+      return createServer(discord, stub, stub);
+    })(), { route: ROUTE, corsOptions: false });
     return handler(request, env, ctx);
   },
 

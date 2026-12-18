@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { DiscordClient } from "../discord";
 import { NotifierCore, type BoostInput, type SqlLike, type WatchInput } from "./core";
+import { NotesStore, type Link, type SaveNoteInput, type TodoInput, type TodoUpdate } from "../notes/store";
 import { routineFire, type RoutineEnv } from "./routine";
 
 interface NotifierEnv extends RoutineEnv {
@@ -10,12 +11,16 @@ interface NotifierEnv extends RoutineEnv {
 /** One instance ("main") keeps the watch list in its own SQLite and runs every cron tick. */
 export class Notifier extends DurableObject<NotifierEnv> {
   private readonly core: NotifierCore;
+  private readonly notes: NotesStore;
 
   constructor(ctx: DurableObjectState, env: NotifierEnv) {
     super(ctx, env);
-    this.core = new NotifierCore(ctx.storage.sql as unknown as SqlLike, {
+    const sql = ctx.storage.sql as unknown as SqlLike;
+    this.notes = new NotesStore(sql);
+    this.core = new NotifierCore(sql, {
       discord: new DiscordClient({ token: env.DISCORD_USER_TOKEN }),
       fire: routineFire(env),
+      summary: () => this.notes.todoSummary(),
     });
   }
 
@@ -45,5 +50,31 @@ export class Notifier extends DurableObject<NotifierEnv> {
   }
   testFire() {
     return this.core.testFire();
+  }
+
+  // Notes and to-dos (same Durable Object, same database).
+  saveNote(input: SaveNoteInput) {
+    return this.notes.saveNote(input);
+  }
+  readNote(path: string) {
+    return this.notes.readNote(path);
+  }
+  listNotes(options?: { prefix?: string; query?: string; link?: Link; limit?: number }) {
+    return this.notes.listNotes(options);
+  }
+  deleteNote(path: string) {
+    return this.notes.deleteNote(path);
+  }
+  linkedItems(refs: Link[]) {
+    return this.notes.linkedItems(refs);
+  }
+  addTodo(input: TodoInput) {
+    return this.notes.addTodo(input);
+  }
+  listTodos(options?: { status?: "open" | "done" | "dropped" | "all"; link?: Link; overdue_only?: boolean; limit?: number }) {
+    return this.notes.listTodos(options);
+  }
+  updateTodo(input: TodoUpdate) {
+    return this.notes.updateTodo(input);
   }
 }

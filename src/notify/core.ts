@@ -71,6 +71,8 @@ export interface Deps {
   now?: () => number;
   /** Returns a number in [0, 1); injectable so tests are deterministic. */
   random?: () => number;
+  /** One extra line (counts only) for notification texts, e.g. open to-dos. */
+  summary?: () => string | null;
 }
 
 interface WatchRow {
@@ -153,6 +155,7 @@ export class NotifierCore {
   private readonly fire: Deps["fire"];
   private readonly clock: () => number;
   private readonly random: () => number;
+  private readonly summary: () => string | null;
   private running = false;
 
   constructor(
@@ -163,6 +166,7 @@ export class NotifierCore {
     this.fire = deps.fire;
     this.clock = deps.now ?? Date.now;
     this.random = deps.random ?? Math.random;
+    this.summary = deps.summary ?? (() => null);
     for (const statement of SCHEMA) this.sql.exec(statement);
     // Columns added after the first release; ignore "duplicate column" on later starts.
     for (const column of ["adaptive INTEGER NOT NULL DEFAULT 0", "min_s INTEGER NOT NULL DEFAULT 0", "max_s INTEGER NOT NULL DEFAULT 0", "jitter_s INTEGER NOT NULL DEFAULT 0", "current_s INTEGER NOT NULL DEFAULT 0", "boost_s INTEGER NOT NULL DEFAULT 0", "boost_until INTEGER NOT NULL DEFAULT 0", "boost_notif INTEGER NOT NULL DEFAULT 0", "expires_at INTEGER NOT NULL DEFAULT 0"]) {
@@ -646,6 +650,8 @@ export class NotifierCore {
         lines.push(`  - channel ${c.name} id ${c.channel_id}: ${c.pend_count} new from ${who}; read with after=${before(c.pend_first_id)}`);
       }
     }
+    const extra = this.summary();
+    if (extra) lines.push("", extra);
     return lines.join("\n");
   }
 }
