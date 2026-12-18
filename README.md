@@ -16,6 +16,7 @@ A small remote MCP server on Cloudflare Workers that lets Claude read and act on
 | `list_threads` | read-only | `channel_id` of a forum, media, text or announcement channel → its threads (forum posts, or threads started from messages), active and archived together, most recently active first (thread id, name, tags, activity times, message count, archived flag, first-message preview). Optional `archived_only`, `limit` (25, max 100) and `offset`. |
 | `list_dms` | read-only | DM and group DM channels, most recent first (channel id, recipients, last message id). Optional `limit` (default 50). |
 | `read_messages` | read-only | `channel_id`, optional `limit` (25, max 100), optional `before` or `after`. Returns oldest → newest, with embed text (bot and webhook posts) included. Text over 700 chars is truncated. |
+| `get_member` | read-only | `guild_id` and `user_id` → a person's server nickname, roles (by name) and join date. |
 | `get_message` | read-only | One message, full text and full embeds. |
 | `view_image` | read-only | `channel_id`, `message_id`, optional `index`. Returns a message's image (attachment or link-preview image) as an MCP image, so Claude can see it. Images over ~3.5 MB are downscaled through Discord's media proxy. |
 | `click_button` | write | Presses a button on a bot's message. Needs `expected_author` (the bot's name) and `button` (its label or custom_id). Reports whether the message changed and any new public messages. |
@@ -44,6 +45,8 @@ A small remote MCP server on Cloudflare Workers that lets Claude read and act on
 | `test_notification` | write | Starts the routine once with a harmless test message. |
 
 The expected-text checks ignore whitespace differences and a trailing `...`. They need at least the first 15 characters, or the whole text if it is shorter. For a message with no text, pass an empty string.
+
+Server nicknames: in server channels `read_messages` and `get_message` add `server_nick` to an author when it differs from their username, so names set by a bot (a verification bot that renames members, for example) show up. Discord does not send nicknames with REST messages, so the server looks each author up (at most 8 new lookups per call, cached for 10 minutes); if Discord refuses, the field is just left out.
 
 Forum posts: a post is a thread, so `read_messages` works on its `thread_id` (the first message is the post itself). Calling `read_messages` on the forum channel itself fails with a hint to use `list_threads`.
 
@@ -86,7 +89,7 @@ Check it with curl. The first command should print `401`:
 curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8787/mcp
 ```
 
-With the right header, the second command should list thirty-one tools:
+With the right header, the second command should list thirty-two tools:
 
 ```sh
 SECRET=$(grep ^SERVER_SECRET= .dev.vars | cut -d= -f2-)

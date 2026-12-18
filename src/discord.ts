@@ -71,6 +71,8 @@ export interface Message {
   flags?: number;
   application_id?: string;
   webhook_id?: string;
+  /** Present on some guild messages: the author's server profile. */
+  member?: { nick?: string | null };
   mentions?: User[];
   mention_everyone?: boolean;
   referenced_message?: { author?: User } | null;
@@ -83,6 +85,13 @@ export interface Message {
   embeds?: Embed[];
   message_reference?: { message_id?: string; channel_id?: string; type?: number };
   message_snapshots?: { message?: { content?: string; attachments?: Attachment[]; embeds?: Embed[] } }[];
+}
+
+export interface Member {
+  nick?: string | null;
+  roles?: string[];
+  joined_at?: string;
+  user?: User;
 }
 
 export interface Guild {
@@ -355,6 +364,29 @@ export class DiscordClient {
     if (Number.isFinite(declared) && declared > maxBytes) throw new ImageTooLarge(declared);
     const bytes = await readLimited(response, maxBytes);
     return { bytes, mimeType };
+  }
+
+  /**
+   * A person's profile in one server (nickname, roles). Tries the member endpoint first, then the profile
+   * endpoint the official client uses; null when neither can say (left the server, no access, unsupported).
+   */
+  async getMember(guildId: string, userId: string): Promise<Member | null> {
+    for (const attempt of [
+      () => this.request<Member>("GET", `/guilds/${guildId}/members/${userId}`),
+      async () => (await this.request<{ guild_member?: Member }>("GET", `/users/${userId}/profile`, { query: { guild_id: guildId, with_mutual_guilds: "false" } })).guild_member ?? null,
+    ]) {
+      try {
+        const member = await attempt();
+        if (member) return member;
+      } catch (error) {
+        if (!(error instanceof DiscordError)) throw error;
+      }
+    }
+    return null;
+  }
+
+  listRoles(guildId: string): Promise<{ id: string; name: string }[]> {
+    return this.request<{ id: string; name: string }[]>("GET", `/guilds/${guildId}/roles`);
   }
 
   /** The account's own user, used to ignore its own messages when watching. */

@@ -2,6 +2,7 @@
 
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { serverNicks } from "./members";
 import type { NotesApi } from "./notes/api";
 import type { Link } from "./notes/store";
 import type { NotifierApi } from "./notify/api";
@@ -178,7 +179,7 @@ const INTERACTION_ANNOTATIONS = { readOnlyHint: false, destructiveHint: true, id
 
 export function createServer(discord: DiscordClient, notifier?: NotifierApi, notes?: NotesApi): McpServer {
   const server = new McpServer(
-    { name: "discord-user-mcp", version: "1.9.0" },
+    { name: "discord-user-mcp", version: "1.10.0" },
     notifier || notes ? { instructions: [notifier && NOTIFICATION_GUIDE, notes && NOTES_GUIDE].filter(Boolean).join("\n\n") } : undefined,
   );
 
@@ -290,10 +291,11 @@ export function createServer(discord: DiscordClient, notifier?: NotifierApi, not
           }
           return text("No messages.");
         }
+        const nicks = await serverNicks(discord, channel_id, messages);
         const lines = messages
           .slice()
           .sort((a, b) => compareSnowflakes(a.id, b.id))
-          .map((m) => JSON.stringify(formatMessage(m, READ_CONTENT_LIMIT)));
+          .map((m) => JSON.stringify(formatMessage(m, READ_CONTENT_LIMIT, nicks)));
         const authors = new Map(messages.map((m) => [m.author.id, m.author.username]));
         const linked = await noteLinks([
           { kind: "channel", id: channel_id },
@@ -360,7 +362,34 @@ export function createServer(discord: DiscordClient, notifier?: NotifierApi, not
       run(async () => {
         const message = await discord.getMessage(channel_id, message_id);
         const linked = (await noteLinks([{ kind: "message", id: `${channel_id}/${message_id}` }]))[`message:${channel_id}/${message_id}`];
-        return text((linked ? `linked to this message: ${describeLinked(linked)}\n` : "") + JSON.stringify(formatMessage(message, SINGLE_CONTENT_LIMIT)));
+        const nicks = await serverNicks(discord, channel_id, [message]);
+        return text((linked ? `linked to this message: ${describeLinked(linked)}\n` : "") + JSON.stringify(formatMessage(message, SINGLE_CONTENT_LIMIT, nicks)));
+      }),
+  );
+
+  server.registerTool(
+    "get_member",
+    {
+      title: "Get a person's server profile",
+      description:
+        "A person's profile inside one server: their server nickname (which can differ from their username and display name, for example when a verification bot renames members), their roles by name, and when they joined. read_messages already shows server_nick for authors when Discord provides it; use this to look up someone who is only mentioned, or to see roles. Fields Discord does not provide are left out.",
+      inputSchema: { guild_id: snowflake("Server (guild) id"), user_id: snowflake("User id") },
+      annotations: READ_ONLY,
+    },
+    ({ guild_id, user_id }) =>
+      run(async () => {
+        const member = await discord.getMember(guild_id, user_id);
+        if (!member) return text("Discord did not return a server profile for this person (they may have left, or the profile is not visible to this account).");
+        const roleNames = new Map((await discord.listRoles(guild_id).catch(() => [])).map((r) => [r.id, r.name]));
+        return text(
+          JSON.stringify({
+            user_id,
+            ...(member.user && { username: member.user.username, ...(member.user.global_name && { display_name: member.user.global_name }) }),
+            ...(member.nick && { server_nick: member.nick }),
+            ...(member.roles?.length && { roles: member.roles.map((id) => roleNames.get(id) ?? id) }),
+            ...(member.joined_at && { joined: member.joined_at }),
+          }),
+        );
       }),
   );
 
