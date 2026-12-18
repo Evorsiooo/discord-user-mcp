@@ -36,8 +36,17 @@ export class Notifier extends DurableObject<NotifierEnv> {
   boost(input: BoostInput) {
     return this.core.boost(input);
   }
-  clearBoost(id: number) {
-    return this.core.clearBoost(id);
+  clearBoost(id?: number, group?: string) {
+    return this.core.clearBoost(id, group);
+  }
+  updateGroup(group: string, settings: Omit<WatchInput, "kind" | "id" | "group">) {
+    return this.core.updateGroup(group, settings);
+  }
+  removeGroup(group: string) {
+    return this.core.removeGroup(group);
+  }
+  afterSend(channelId: string) {
+    return this.core.afterSend(channelId);
   }
   addReminder(input: ReminderInput) {
     return this.core.addReminder(input);
@@ -51,8 +60,8 @@ export class Notifier extends DurableObject<NotifierEnv> {
   removeWatch(id: number) {
     return this.core.removeWatch(id);
   }
-  snooze(minutes: number, id?: number) {
-    return this.core.snooze(minutes, id);
+  snooze(minutes: number, id?: number, group?: string) {
+    return this.core.snooze(minutes, id, group);
   }
   configure(options: { default_check_minutes?: number; daily_cap?: number; resume?: boolean }) {
     return this.core.configure(options);

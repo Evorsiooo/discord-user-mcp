@@ -593,3 +593,152 @@ describe("reminder timing margin", () => {
     expect(next).toBeLessThan(Math.floor(repeating.state.now / 1000) + 26 * 3600);
   });
 });
+
+describe("groups", () => {
+  it("snooze, boost, update and remove a whole group at once", async () => {
+    const { core, state } = setup();
+    state.channels.set("c2", { id: "c2", type: 0, name: "second", last_message_id: sf(100) });
+    state.channels.set("c3", { id: "c3", type: 0, name: "loner", last_message_id: sf(100) });
+    await core.addWatch({ kind: "channel", id: "c1", group: "project x", check_every_minutes: 30 });
+    await core.addWatch({ kind: "channel", id: "c2", group: "project x", check_every_minutes: 30 });
+    await core.addWatch({ kind: "channel", id: "c3", check_every_minutes: 30 });
+    core.boost({ group: "project x", check_every_minutes: 5, for_minutes: 30 });
+    const status = core.status().watches as { group?: string; boost?: unknown }[];
+    expect(status.filter((w) => w.boost)).toHaveLength(2);
+    expect(core.snooze(60, undefined, "project x")).toBe(2);
+    await core.updateGroup("project x", { quiet_minutes: 15 });
+    expect((core.status().watches as { quiet_minutes?: number }[]).filter((w) => w.quiet_minutes === 15)).toHaveLength(2);
+    expect(() => core.boost({ group: "nope", check_every_minutes: 5, for_minutes: 30 })).toThrow(/No watches in group/);
+    expect(() => core.boost({ check_every_minutes: 5, for_minutes: 30 })).toThrow(/exactly one/);
+    expect(core.removeGroup("project x")).toBe(2);
+    expect(core.status().watches).toHaveLength(1);
+  });
+});
+
+describe("check faster after sending", () => {
+  it("boosts the chat the message went to, until the next notification", async () => {
+    const { core, state, advance, post } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 120, after_send_check_minutes: 5, after_send_for_minutes: 60 });
+    state.channels.set("c9", { id: "c9", type: 0, name: "other", last_message_id: sf(1) });
+    await core.addWatch({ kind: "channel", id: "c9", check_every_minutes: 120 });
+    expect(core.afterSend("c9")).toBe(0); // not opted in
+    expect(core.afterSend("c1")).toBe(1);
+    expect((core.status().watches[0] as { boost?: unknown }).boost).toMatchObject({ check_every_minutes: 5, or_until_next_notification: true });
+    advance(300);
+    post("c1", msg(sf(1)));
+    await core.tick();
+    expect(state.fires).toHaveLength(1);
+    expect((core.status().watches[0] as { boost?: unknown }).boost).toBeUndefined();
+  });
+});
+
+describe("active hours", () => {
+  // T0 is 2027-01-15 08:00 UTC, a Friday.
+  const hours = (extra: Record<string, unknown> = {}) => ({ timezone: "UTC", from: "09:00", to: "17:00", ...extra });
+
+  it("collects messages outside the window and delivers when it opens, checking nothing meanwhile", async () => {
+    const { core, state, advance, post } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 5, active_hours: hours() });
+    advance(300);
+    post("c1", msg(sf(1)));
+    state.requests.length = 0;
+    await core.tick();
+    expect(state.requests).toEqual([]);
+    expect(state.fires).toHaveLength(0);
+    advance(3600 - 300 + 60); // 09:01 UTC
+    await core.tick();
+    expect(state.fires).toHaveLength(1);
+  });
+
+  it("with slow off-hours checks it holds notifications but keeps looking", async () => {
+    const { core, state, advance, post } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 5, active_hours: hours({ off_hours_check_minutes: 60 }) });
+    advance(300);
+    post("c1", msg(sf(1)));
+    state.requests.length = 0;
+    await core.tick();
+    expect(state.requests).toContain("messages c1");
+    expect(state.fires).toHaveLength(0);
+    expect(core.status().watches[0]!.pending_messages).toBe(1);
+  });
+
+  it("handles overnight windows, days and bad input", async () => {
+    const { core } = setup();
+    await expect(core.addWatch({ kind: "channel", id: "c1", active_hours: hours({ timezone: "Mars/Olympus" }) })).rejects.toThrow(/IANA/);
+    await expect(core.addWatch({ kind: "channel", id: "c1", active_hours: hours({ from: "9am" }) })).rejects.toThrow(/24 hour/);
+    const w = (await core.addWatch({ kind: "channel", id: "c1", active_hours: hours({ from: "22:00", to: "06:00", days: ["mon", "fri"] }) })) as { active_hours: { days: string[] } };
+    expect(w.active_hours.days).toEqual(["mon", "fri"]);
+    const { inWindow } = await import("../src/notify/schedule");
+    const win = { tz: "UTC", from: 22 * 60, to: 6 * 60, days: 1 | 16 }; // Mon and Fri
+    expect(inWindow(win, Date.parse("2027-01-15T23:00:00Z") / 1000)).toBe(true); // Fri night
+    expect(inWindow(win, Date.parse("2027-01-16T03:00:00Z") / 1000)).toBe(true); // still Fri's window
+    expect(inWindow(win, Date.parse("2027-01-16T23:00:00Z") / 1000)).toBe(false); // Sat night
+    expect(inWindow({ tz: "Europe/Brussels", from: 9 * 60, to: 17 * 60, days: 127 }, Date.parse("2027-01-15T08:30:00Z") / 1000)).toBe(true); // 09:30 local
+  });
+
+  it("clears with null", async () => {
+    const { core } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", active_hours: hours() });
+    const cleared = (await core.addWatch({ kind: "channel", id: "c1", active_hours: null })) as Record<string, unknown>;
+    expect(cleared.active_hours).toBeUndefined();
+  });
+});
+
+describe("urgent activity", () => {
+  it("skips the quiet period, the schedule and the per-watch cap, but not the global cap", async () => {
+    const { core, state, advance, post } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 5, quiet_minutes: 120, max_per_day: 1, urgent: { mentions: true } });
+    advance(300);
+    post("c1", msg(sf(1)));
+    await core.tick();
+    expect(state.fires).toHaveLength(0); // ordinary message waits out the quiet period
+    advance(300);
+    post("c1", msg(sf(2), "5", { mentions: [{ id: ME, username: "me" }] }));
+    await core.tick();
+    expect(state.fires).toHaveLength(1);
+    expect(state.fires[0]).toContain("URGENT");
+    advance(300);
+    post("c1", msg(sf(3), "5", { mentions: [{ id: ME, username: "me" }] }));
+    await core.tick();
+    expect(state.fires).toHaveLength(2); // per-watch cap of 1 does not apply
+    core.configure({ daily_cap: 2 });
+    advance(300);
+    post("c1", msg(sf(4), "5", { mentions: [{ id: ME, username: "me" }] }));
+    await core.tick();
+    expect(state.fires).toHaveLength(2); // global cap still holds
+  });
+
+  it("can trigger on certain people or a burst, and a snooze still wins", async () => {
+    const people = setup();
+    await people.core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 5, quiet_minutes: 120, urgent: { user_ids: ["555555555555555555"] } });
+    people.advance(300);
+    people.post("c1", msg(sf(1), "555555555555555555"));
+    await people.core.tick();
+    expect(people.state.fires).toHaveLength(1);
+
+    const burst = setup();
+    await burst.core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 5, quiet_minutes: 120, urgent: { burst: 3 } });
+    burst.advance(300);
+    burst.post("c1", msg(sf(1)), msg(sf(2)));
+    await burst.core.tick();
+    expect(burst.state.fires).toHaveLength(0);
+    burst.advance(300);
+    burst.post("c1", msg(sf(3)));
+    await burst.core.tick();
+    expect(burst.state.fires).toHaveLength(1);
+
+    const snoozed = setup();
+    await snoozed.core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 5, urgent: { user_ids: ["555555555555555555"] } });
+    snoozed.core.snooze(60);
+    snoozed.advance(300);
+    snoozed.post("c1", msg(sf(1), "555555555555555555"));
+    await snoozed.core.tick();
+    expect(snoozed.state.fires).toHaveLength(0);
+  });
+
+  it("rejects bad urgent settings", async () => {
+    const { core } = setup();
+    await expect(core.addWatch({ kind: "channel", id: "c1", urgent: { user_ids: ["abc"] } })).rejects.toThrow(/user ids/);
+    await expect(core.addWatch({ kind: "channel", id: "c1", urgent: { burst: 1 } })).rejects.toThrow(/between 2 and 200/);
+  });
+});
