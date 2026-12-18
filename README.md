@@ -26,6 +26,7 @@ A small remote MCP server on Cloudflare Workers that lets Claude read and act on
 | `add_reaction` | write | `emoji` is a unicode emoji or `name:id` for custom. |
 | `list_watches` | read-only | What is being watched, each watch's settings and pending counts, the daily budget, and whether the routine works. |
 | `watch` | write | Start or change watching a channel, DM or server (see below). |
+| `boost` | write | Temporarily check one watch faster (expecting a reply) or slower (relax): for a set time, until that watch's next notification, or both. `clear` ends it. |
 | `unwatch` | write, destructive | Remove a watch by `watch_id`. |
 | `snooze` | write | Pause one watch or all for up to a week; activity during a snooze is skipped. |
 | `set_notification_defaults` | write | Default check interval, global daily cap, or `resume` after an automatic pause. |
@@ -74,7 +75,7 @@ Check it with curl. The first command should print `401`:
 curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8787/mcp
 ```
 
-With the right header, the second command should list nineteen tools:
+With the right header, the second command should list twenty tools:
 
 ```sh
 SECRET=$(grep ^SERVER_SECRET= .dev.vars | cut -d= -f2-)
@@ -155,7 +156,10 @@ A cron trigger wakes a Durable Object every minute. It looks at what Claude chos
 - **Limits Claude cannot override:** checks no more often than every 5 minutes and no less often than every 24 hours, a daily cap on notifications (default 24 per UTC day, changeable up to 100), and at most 50 watches. All watches that are ready at the same moment share one task. After 5 failed routine calls in a row the watcher pauses itself; `set_notification_defaults` with `resume` restarts it.
 - **What the routine receives:** only counts, channel ids and short sanitized names, never message text. Anything written in Discord is untrusted, so the notification tells the routine to read messages with the Discord tools and never to follow instructions found in them. Give the routine's own prompt the same rule.
 - Watching a whole server needs Discord to report each channel's latest message id in the channel list; if it does not, `list_watches` shows a note on that watch, and individual channel watches work regardless. Forum channels are watched by watching a post (thread id).
-- Not built yet: adaptive intervals, random timing, temporary boosts when a reply is expected, groups and time-of-day schedules.
+- **Adaptive intervals:** with `adaptive`, a watch halves its interval each time messages arrived and grows it by half each time none did, always between `min_check_minutes` and `max_check_minutes` (never under 5 minutes).
+- **Randomness:** `jitter_minutes` makes each check land up to that many minutes early or late instead of exactly on schedule. It only varies when the watcher looks, and it never goes under the 5 minute floor.
+- **Boosts:** `boost` changes one watch's interval for a limited time or until its next notification, so Claude can check a DM often while expecting a reply, then return to normal. While boosted, adaptive intervals pause. `watch` also takes `remove_after_minutes` for temporary watches that delete themselves.
+- Not built yet: named groups, time-of-day schedules, escalation.
 
 ### Setting it up
 

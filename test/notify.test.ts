@@ -33,7 +33,7 @@ function msg(id: string, author = "111111111111111111", extra: Partial<Message> 
   };
 }
 
-function setup(options: { fire?: boolean } = {}) {
+function setup(options: { fire?: boolean; random?: () => number } = {}) {
   const state = {
     now: T0,
     channels: new Map<string, Channel>(),
@@ -70,7 +70,7 @@ function setup(options: { fire?: boolean } = {}) {
     if (state.failFire) throw new Error("Routine endpoint answered HTTP 500");
     state.fires.push(text);
   };
-  const core = new NotifierCore(sqlAdapter(), { discord, fire, now: () => state.now });
+  const core = new NotifierCore(sqlAdapter(), { discord, fire, now: () => state.now, random: options.random });
   const advance = (seconds: number) => (state.now += seconds * 1000);
   // Posted messages get real snowflakes stamped with the fake clock, as Discord would.
   let counter = 0;
@@ -242,6 +242,120 @@ describe("digest, intervals and limits", () => {
   });
 });
 
+describe("adaptive intervals and randomness", () => {
+  const nextCheck = (core: NotifierCore) => Date.parse(core.status().watches[0]!.next_check as string) / 1000;
+  const current = (core: NotifierCore) => (core.status().watches[0] as { adaptive?: { current_check_minutes: number } }).adaptive!.current_check_minutes;
+
+  it("checks more often where messages arrive and less often where none do, within bounds", async () => {
+    const { core, advance, post } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 40, adaptive: true, min_check_minutes: 10, max_check_minutes: 60, quiet_minutes: 240 });
+    expect(current(core)).toBe(40);
+    advance(2400);
+    post("c1", msg(sf(1)));
+    await core.tick();
+    expect(current(core)).toBe(20);
+    advance(1200);
+    post("c1", msg(sf(2)));
+    await core.tick();
+    expect(current(core)).toBe(10);
+    advance(600);
+    post("c1", msg(sf(3)));
+    await core.tick();
+    expect(current(core)).toBe(10); // never below the minimum
+    for (let i = 0; i < 8; i++) {
+      advance(3600);
+      await core.tick();
+    }
+    expect(current(core)).toBe(60); // never above the maximum
+  });
+
+  it("rejects inverted bounds, and non-adaptive watches ignore them", async () => {
+    const { core } = setup();
+    await expect(core.addWatch({ kind: "channel", id: "c1", adaptive: true, min_check_minutes: 60, max_check_minutes: 10 })).rejects.toThrow(/cannot be larger/);
+    const plain = (await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 15 })) as Record<string, unknown>;
+    expect(plain.adaptive).toBeUndefined();
+  });
+
+  it("jitter moves the next check inside the margin and never under the 5 minute floor", async () => {
+    const early = setup({ random: () => 0 });
+    await early.core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 30, jitter_minutes: 10 });
+    early.advance(1800);
+    await early.core.tick();
+    expect(nextCheck(early.core) - early.state.now / 1000).toBe(20 * 60);
+
+    const late = setup({ random: () => 0.999999 });
+    await late.core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 30, jitter_minutes: 10 });
+    late.advance(1800);
+    await late.core.tick();
+    expect(nextCheck(late.core) - late.state.now / 1000).toBeGreaterThan(39 * 60);
+    expect(nextCheck(late.core) - late.state.now / 1000).toBeLessThanOrEqual(40 * 60);
+
+    const floor = setup({ random: () => 0 });
+    await floor.core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 5, jitter_minutes: 60 });
+    floor.advance(300);
+    await floor.core.tick();
+    expect(nextCheck(floor.core) - floor.state.now / 1000).toBeGreaterThanOrEqual(300);
+  });
+});
+
+describe("boosts and temporary watches", () => {
+  const w = (core: NotifierCore) => core.status().watches[0] as Record<string, unknown>;
+
+  it("checks faster for a limited time, then goes back to normal", async () => {
+    const { core, state, advance } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 60 });
+    core.boost({ watch_id: 1, check_every_minutes: 5, for_minutes: 20 });
+    state.requests.length = 0;
+    for (let i = 0; i < 4; i++) {
+      advance(300);
+      await core.tick();
+    }
+    expect(state.requests.filter((r) => r.startsWith("messages"))).toHaveLength(4);
+    advance(300);
+    await core.tick();
+    expect(w(core).boost).toBeUndefined();
+    state.requests.length = 0;
+    advance(600);
+    await core.tick();
+    expect(state.requests).toEqual([]); // back to hourly
+  });
+
+  it("ends at the next notification when asked", async () => {
+    const { core, state, advance, post } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 60 });
+    core.boost({ watch_id: 1, check_every_minutes: 5, for_minutes: 600, until_notification: true });
+    advance(300);
+    await core.tick();
+    expect(w(core).boost).toMatchObject({ or_until_next_notification: true });
+    post("c1", msg(sf(1)));
+    advance(300);
+    await core.tick();
+    expect(state.fires).toHaveLength(1);
+    expect(w(core).boost).toBeUndefined();
+  });
+
+  it("can slow a watch down, refuses open-ended or too-fast boosts, and can clear one", async () => {
+    const { core } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 10 });
+    expect(() => core.boost({ watch_id: 1, check_every_minutes: 5 })).toThrow(/ends/);
+    expect(() => core.boost({ watch_id: 1, check_every_minutes: 1, for_minutes: 30 })).toThrow(/between 5/);
+    expect(() => core.boost({ watch_id: 9, check_every_minutes: 5, for_minutes: 30 })).toThrow(/No watch/);
+    core.boost({ watch_id: 1, check_every_minutes: 600, for_minutes: 120 });
+    expect(w(core).boost).toMatchObject({ check_every_minutes: 600 });
+    core.clearBoost(1);
+    expect(w(core).boost).toBeUndefined();
+  });
+
+  it("temporary watches remove themselves", async () => {
+    const { core, advance } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 5, remove_after_minutes: 30 });
+    expect(core.status().watches).toHaveLength(1);
+    advance(1900);
+    await core.tick();
+    expect(core.status().watches).toHaveLength(0);
+  });
+});
+
 describe("servers", () => {
   const guild = "700000000000000001";
   it("baselines existing channels and reports only the changed ones", async () => {
@@ -376,5 +490,23 @@ describe("notification tools", () => {
     const server = createServer(client) as unknown as { _registeredTools: Record<string, unknown> };
     names.push(...Object.keys(server._registeredTools ?? {}));
     expect(names).not.toContain("watch");
+  });
+});
+
+describe("server instructions", () => {
+  it("are sent with a notifier and carry no tool documentation", async () => {
+    const { core } = setup();
+    const discord = new DiscordClient({ token: "t", fetch: async () => new Response("{}") });
+    const handler = createMcpHandler(() => createServer(discord, core), { corsOptions: false });
+    const response = await handler.fetch(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { Host: "localhost", "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } }),
+      }),
+    );
+    const raw = await response.text();
+    expect(raw).toContain("read_messages yourself");
+    expect(raw).toContain("no memory of earlier ones");
   });
 });
