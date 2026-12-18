@@ -20,6 +20,7 @@ export interface User {
   id: string;
   username: string;
   global_name?: string | null;
+  bot?: boolean;
 }
 
 export interface Attachment {
@@ -70,6 +71,9 @@ export interface Message {
   flags?: number;
   application_id?: string;
   webhook_id?: string;
+  mentions?: User[];
+  mention_everyone?: boolean;
+  referenced_message?: { author?: User } | null;
   components?: Component[];
   author: User;
   content: string;
@@ -351,6 +355,11 @@ export class DiscordClient {
     if (Number.isFinite(declared) && declared > maxBytes) throw new ImageTooLarge(declared);
     const bytes = await readLimited(response, maxBytes);
     return { bytes, mimeType };
+  }
+
+  /** The account's own user, used to ignore its own messages when watching. */
+  getSelf(): Promise<User> {
+    return this.request<User>("GET", "/users/@me");
   }
 
   listDmChannels(): Promise<Channel[]> {

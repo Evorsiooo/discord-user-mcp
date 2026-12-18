@@ -6,5 +6,11 @@
   "compatibility_flags": ["nodejs_compat"],
   // Secrets (DISCORD_USER_TOKEN, SERVER_SECRET) are set with `wrangler secret put`,
   // never here. Workers Logs stays off so request data is not retained.
-  "observability": { "enabled": false }
+  "observability": { "enabled": false },
+  // The watcher: one Durable Object (SQLite, free plan) holds the watch list, and a
+  // cron trigger wakes it every minute. With no watches it makes no Discord requests.
+  // Also set as secrets (never here): ROUTINE_FIRE_URL and ROUTINE_TOKEN.
+  "durable_objects": { "bindings": [{ "name": "NOTIFIER", "class_name": "Notifier" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Notifier"] }],
+  "triggers": { "crons": ["* * * * *"] }
 }
