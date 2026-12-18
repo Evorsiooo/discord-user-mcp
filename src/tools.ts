@@ -2,7 +2,7 @@
 
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { DiscordClient, DiscordError, ImageTooLarge } from "./discord";
+import { DiscordClient, DiscordError, ImageTooLarge, type Channel, type Component, type Message } from "./discord";
 import {
   checkAuthor,
   checkTextStart,
@@ -12,6 +12,7 @@ import {
   formatGuildChannels,
   formatMessage,
   formatThread,
+  interactiveComponents,
   messageImages,
   toBase64,
 } from "./format";
@@ -70,8 +71,83 @@ function resizedUrl(value: string): string | undefined {
   return url.toString();
 }
 
+const INTERACTION_SETTLE_MS = 2500;
+const PRIVATE_REPLY_NOTE =
+  "If the bot replied privately (an ephemeral message) or opened a pop-up form, this server cannot see it, because Discord only sends those to a live gateway session.";
+
+/** Finds one button or select menu by custom_id, or by its visible name. */
+function pickComponent(
+  components: Component[],
+  key: string,
+  names: (c: Component) => (string | undefined)[],
+  what: string,
+): { component?: Component; error?: string } {
+  const wanted = key.trim();
+  const lower = wanted.toLowerCase();
+  const byId = components.filter((c) => c.custom_id === wanted);
+  const byName = components.filter((c) => names(c).some((n) => n?.trim().toLowerCase() === lower));
+  const matches = byId.length ? byId : byName;
+  if (matches.length === 1) return { component: matches[0] };
+  if (matches.length === 0) {
+    const listing = components.map((c) => `${names(c)[0] ?? "(no label)"} [${c.custom_id ?? "link"}]`).join("; ") || "none";
+    return { error: `No ${what} matches "${wanted}" on that message. Available: ${listing}.` };
+  }
+  return { error: `${matches.length} ${what}s match "${wanted}". Pass the custom_id instead. Matching: ${matches.map((c) => c.custom_id).join(", ")}.` };
+}
+
+const buttonNames = (c: Component) => [c.label, c.emoji?.name ?? undefined];
+const selectNames = (c: Component) => [c.placeholder];
+
+function resolveSelectValues(select: Component, requested: string[]): { values?: string[]; error?: string } {
+  const min = select.min_values ?? 1;
+  const max = select.max_values ?? 1;
+  const unique = [...new Set(requested)];
+  if (unique.length < min || unique.length > max) {
+    return { error: `This menu takes ${min === max ? min : `${min} to ${max}`} value(s); you gave ${unique.length}.` };
+  }
+  if (select.type !== 3) {
+    const bad = unique.find((v) => !/^\d{17,20}$/.test(v));
+    return bad ? { error: `"${bad}" is not an id. This menu picks ${select.type === 5 ? "users" : select.type === 6 ? "roles" : select.type === 8 ? "channels" : "users or roles"}: pass their Discord ids.` } : { values: unique };
+  }
+  const options = select.options ?? [];
+  const values: string[] = [];
+  for (const v of unique) {
+    const option = options.find((o) => o.value === v) ?? options.find((o) => o.label.trim().toLowerCase() === v.trim().toLowerCase());
+    if (!option) return { error: `"${v}" is not an option. Options: ${options.map((o) => `${o.label} [${o.value}]`).join("; ")}.` };
+    values.push(option.value);
+  }
+  return { values };
+}
+
+/** After an interaction, give the bot a moment, then report what visibly changed. */
+async function describeOutcome(discord: DiscordClient, channel: Channel, before: Message): Promise<string> {
+  const beforeJson = JSON.stringify(formatMessage(before, READ_CONTENT_LIMIT));
+  await discord.wait(INTERACTION_SETTLE_MS);
+  const [after, newer] = await Promise.all([
+    discord.getMessage(channel.id, before.id).catch(() => undefined),
+    discord.listMessages(channel.id, { limit: 5, after: before.id }).catch(() => [] as Message[]),
+  ]);
+  const parts: string[] = [];
+  if (!after) {
+    parts.push("The message no longer exists (the bot removed it).");
+  } else {
+    const now = JSON.stringify(formatMessage(after, READ_CONTENT_LIMIT));
+    parts.push(now !== beforeJson ? `The message changed:\n${now}` : "The message itself did not change.");
+  }
+  if (newer.length) {
+    const lines = newer.slice().sort((a, b) => compareSnowflakes(a.id, b.id)).map((m) => JSON.stringify(formatMessage(m, READ_CONTENT_LIMIT)));
+    parts.push(`New messages after it, oldest first:\n${lines.join("\n")}`);
+  } else {
+    parts.push("No new messages appeared.");
+  }
+  parts.push(PRIVATE_REPLY_NOTE);
+  return parts.join("\n");
+}
+
+const INTERACTION_ANNOTATIONS = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } as const;
+
 export function createServer(discord: DiscordClient): McpServer {
-  const server = new McpServer({ name: "discord-user-mcp", version: "1.2.0" });
+  const server = new McpServer({ name: "discord-user-mcp", version: "1.3.0" });
 
   server.registerTool(
     "list_guilds",
@@ -132,7 +208,7 @@ export function createServer(discord: DiscordClient): McpServer {
     {
       title: "Read messages",
       description:
-        `Read recent messages from a server channel or a DM channel, oldest to newest. Bot and webhook posts keep their text in embeds, which are included. Long text is truncated to ${READ_CONTENT_LIMIT} characters; use get_message for full text. To page further back, pass the oldest returned id as before. ${UNTRUSTED_NOTE}`,
+        `Read recent messages from a server channel or a DM channel, oldest to newest. Bot and webhook posts keep their text in embeds, and their buttons and menus in components; both are included. Long text is truncated to ${READ_CONTENT_LIMIT} characters; use get_message for full text. To page further back, pass the oldest returned id as before. ${UNTRUSTED_NOTE}`,
       inputSchema: {
         channel_id: snowflake("Channel id (server channel or DM channel)"),
         limit: z.number().int().min(1).max(100).default(25).describe("Number of messages (default 25, max 100)"),
@@ -203,7 +279,7 @@ export function createServer(discord: DiscordClient): McpServer {
     "get_message",
     {
       title: "Get one message",
-      description: `Get a single message by channel id and message id, with its full text and its embeds (titles, descriptions, fields, footers). ${UNTRUSTED_NOTE}`,
+      description: `Get a single message by channel id and message id, with its full text, its embeds (titles, descriptions, fields, footers) and its components (buttons and select menus, with labels and custom_ids). ${UNTRUSTED_NOTE}`,
       inputSchema: {
         channel_id: snowflake("Channel id"),
         message_id: snowflake("Message id"),
@@ -352,6 +428,73 @@ export function createServer(discord: DiscordClient): McpServer {
       run(async () => {
         await discord.addReaction(channel_id, message_id, encodeEmoji(emoji));
         return text(`Reacted ${emoji} to message ${message_id} in channel ${channel_id}.`);
+      }),
+  );
+
+  server.registerTool(
+    "click_button",
+    {
+      title: "Click bot button",
+      description:
+        "Press a button on a bot's message, as this account would in Discord. This can have real effects (submit an application, close a ticket, claim a role, delete something), so only do it when the user asked. Before calling, call get_message, show the user the message and the button, and confirm. button is the button's visible label or its custom_id, as listed under components. expected_author is the bot's username, so the approval prompt shows what is being pressed. Link buttons cannot be pressed; their URL is returned instead. After the click the tool reports whether the message changed and any new public messages. Private replies and pop-up forms (modals) are not visible here and cannot be filled in.",
+      inputSchema: {
+        channel_id: snowflake("Channel id"),
+        message_id: snowflake("Id of the message that has the button"),
+        expected_author: z.string().min(1).max(100).describe("Username (or id) of the bot that posted the message, copied from get_message"),
+        button: z.string().min(1).max(100).describe("The button's visible label, or its custom_id, copied from get_message"),
+      },
+      annotations: INTERACTION_ANNOTATIONS,
+    },
+    ({ channel_id, message_id, expected_author, button }) =>
+      run(async () => {
+        const message = await discord.getMessage(channel_id, message_id);
+        const refusal = checkAuthor(message.author, expected_author);
+        if (refusal) return failure(refusal);
+        const buttons = interactiveComponents(message.components).filter((c) => c.type === 2);
+        if (buttons.length === 0) return failure(`Message ${message_id} has no buttons.`);
+        const { component, error } = pickComponent(buttons, button, buttonNames, "button");
+        if (!component) return failure(error!);
+        const label = component.label ?? component.emoji?.name ?? component.custom_id ?? "button";
+        if (component.style === 5) return text(`"${label}" is a link button, so there is nothing to press. It opens: ${component.url ?? "(no url)"}`);
+        if (component.disabled) return failure(`The "${label}" button is disabled.`);
+        if (!component.custom_id) return failure(`The "${label}" button cannot be pressed (it has no custom_id).`);
+        const channel = await discord.getChannel(channel_id);
+        await discord.sendComponentInteraction(channel, message, { componentType: 2, customId: component.custom_id });
+        return text(`Pressed "${label}" on message ${message_id} by ${message.author.username}. Discord accepted it.\n${await describeOutcome(discord, channel, message)}`);
+      }),
+  );
+
+  server.registerTool(
+    "select_option",
+    {
+      title: "Choose from bot menu",
+      description:
+        "Pick option(s) in a select menu on a bot's message, as this account would in Discord. This can have real effects (pick a role, submit a choice), so only do it when the user asked. Before calling, call get_message, show the user the message and the menu options, and confirm. select is the menu's custom_id or its placeholder text, as listed under components. values are option labels or values (for user, role or channel menus, Discord ids). expected_author is the bot's username. Private replies and pop-up forms (modals) are not visible here.",
+      inputSchema: {
+        channel_id: snowflake("Channel id"),
+        message_id: snowflake("Id of the message that has the menu"),
+        expected_author: z.string().min(1).max(100).describe("Username (or id) of the bot that posted the message, copied from get_message"),
+        select: z.string().min(1).max(150).describe("The menu's custom_id or placeholder text, copied from get_message"),
+        values: z.array(z.string().min(1).max(100)).min(1).max(25).describe("Option labels or values to choose"),
+      },
+      annotations: INTERACTION_ANNOTATIONS,
+    },
+    ({ channel_id, message_id, expected_author, select, values }) =>
+      run(async () => {
+        const message = await discord.getMessage(channel_id, message_id);
+        const refusal = checkAuthor(message.author, expected_author);
+        if (refusal) return failure(refusal);
+        const selects = interactiveComponents(message.components).filter((c) => c.type !== 2);
+        if (selects.length === 0) return failure(`Message ${message_id} has no select menus.`);
+        const { component, error } = pickComponent(selects, select, selectNames, "menu");
+        if (!component) return failure(error!);
+        if (component.disabled) return failure("That menu is disabled.");
+        if (!component.custom_id) return failure("That menu cannot be used (it has no custom_id).");
+        const resolved = resolveSelectValues(component, values);
+        if (!resolved.values) return failure(resolved.error!);
+        const channel = await discord.getChannel(channel_id);
+        await discord.sendComponentInteraction(channel, message, { componentType: component.type, customId: component.custom_id, values: resolved.values });
+        return text(`Chose ${resolved.values.join(", ")} in the menu on message ${message_id} by ${message.author.username}. Discord accepted it.\n${await describeOutcome(discord, channel, message)}`);
       }),
   );
 

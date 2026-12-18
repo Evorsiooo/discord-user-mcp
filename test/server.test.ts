@@ -482,3 +482,153 @@ describe("threads in text channels", () => {
     expect(text).not.toContain("Elsewhere");
   });
 });
+
+describe("bot components", () => {
+  const BOT = { id: "900000000000000001", username: "Tickets v2", global_name: null };
+  const GUILD = "800000000000000001";
+  const withButtons = {
+    ...message,
+    author: BOT,
+    application_id: "900000000000000001",
+    flags: 0,
+    content: "Open a ticket",
+    components: [
+      {
+        type: 1,
+        components: [
+          { type: 2, style: 3, label: "Open ticket", custom_id: "ticket:open" },
+          { type: 2, style: 4, label: "Close", custom_id: "ticket:close", disabled: true },
+          { type: 2, style: 5, label: "Docs", url: "https://example.com/docs" },
+          { type: 2, style: 2, label: "Retry", custom_id: "retry:1" },
+          { type: 2, style: 2, label: "Retry", custom_id: "retry:2" },
+        ],
+      },
+      {
+        type: 1,
+        components: [
+          {
+            type: 3,
+            custom_id: "role:pick",
+            placeholder: "Choose a role",
+            min_values: 1,
+            max_values: 2,
+            options: [
+              { label: "Gamer", value: "r1", description: "Plays games" },
+              { label: "Artist", value: "r2" },
+            ],
+          },
+        ],
+      },
+      { type: 17, components: [{ type: 9, components: [{ type: 10, content: "hi" }], accessory: { type: 2, style: 1, label: "Nested", custom_id: "nested:1" } }] },
+    ],
+  };
+
+  function bot(extra?: Responder) {
+    let clicked = false;
+    return fakeDiscord(async (c) => {
+      if (extra) return extra(c);
+      if (c.method === "POST" && c.url.endsWith("/interactions")) {
+        clicked = true;
+        return new Response(null, { status: 204 });
+      }
+      if (c.url.includes("/messages?")) return json(clicked ? [{ ...message, id: "222222222222222299", author: BOT, content: "Ticket created: #ticket-1" }] : []);
+      if (c.url.includes("/messages/")) return json(clicked ? { ...withButtons, content: "Ticket opened" } : withButtons);
+      return json({ id: CHANNEL, type: 0, name: "tickets", guild_id: GUILD });
+    });
+  }
+
+  it("lists buttons and menus, including nested ones, in get_message", async () => {
+    const { client } = bot();
+    const result = JSON.parse((await callTool(client, "get_message", { channel_id: CHANNEL, message_id: MESSAGE })).content[0]!.text);
+    const labels = result.components.map((c: { label?: string; select_type?: string }) => c.label ?? c.select_type);
+    expect(labels).toEqual(["Open ticket", "Close", "Docs", "Retry", "Retry", "string", "Nested"]);
+    expect(result.components[1].disabled).toBe(true);
+    expect(result.components[5].options[0]).toEqual({ label: "Gamer", value: "r1", description: "Plays games" });
+  });
+
+  it("presses a button with the right interaction payload and reports what changed", async () => {
+    const { client, calls } = bot();
+    const result = await callTool(client, "click_button", { channel_id: CHANNEL, message_id: MESSAGE, expected_author: "tickets v2", button: "open TICKET" });
+    expect(result.isError).toBeFalsy();
+    const post = calls.find((c) => c.method === "POST")!;
+    const body = JSON.parse(post.body!);
+    expect(body).toMatchObject({
+      type: 3,
+      guild_id: GUILD,
+      channel_id: CHANNEL,
+      message_id: MESSAGE,
+      application_id: BOT.id,
+      message_flags: 0,
+      data: { component_type: 2, custom_id: "ticket:open" },
+    });
+    expect(body.session_id).toMatch(/^[0-9a-f]{32}$/);
+    const text = result.content[0]!.text;
+    expect(text).toContain("The message changed");
+    expect(text).toContain("Ticket created: #ticket-1");
+    expect(text).toContain("ephemeral");
+  });
+
+  it("omits guild_id in a DM", async () => {
+    const { client, calls } = fakeDiscord((c) => {
+      if (c.method === "POST") return new Response(null, { status: 204 });
+      if (c.url.includes("/messages?")) return json([]);
+      if (c.url.includes("/messages/")) return json(withButtons);
+      return json({ id: CHANNEL, type: 1 });
+    });
+    await callTool(client, "click_button", { channel_id: CHANNEL, message_id: MESSAGE, expected_author: BOT.id, button: "ticket:open" });
+    expect("guild_id" in JSON.parse(calls.find((c) => c.method === "POST")!.body!)).toBe(false);
+  });
+
+  it("refuses without sending anything when the check fails", async () => {
+    const cases: [Record<string, unknown>, string][] = [
+      [{ expected_author: "someone-else", button: "Open ticket" }, "expected_author does not match"],
+      [{ expected_author: BOT.username, button: "Nope" }, "No button matches"],
+      [{ expected_author: BOT.username, button: "Close" }, "disabled"],
+      [{ expected_author: BOT.username, button: "Retry" }, "Pass the custom_id"],
+      [{ expected_author: BOT.username, button: "Docs" }, "https://example.com/docs"],
+    ];
+    for (const [args, expected] of cases) {
+      const { client, calls } = bot();
+      const result = await callTool(client, "click_button", { channel_id: CHANNEL, message_id: MESSAGE, ...args });
+      expect(result.content[0]!.text).toContain(expected);
+      expect(calls.some((c) => c.method === "POST")).toBe(false);
+    }
+  });
+
+  it("clicks a nested button and a duplicate label by custom_id", async () => {
+    const { client, calls } = bot();
+    await callTool(client, "click_button", { channel_id: CHANNEL, message_id: MESSAGE, expected_author: BOT.username, button: "retry:2" });
+    expect(JSON.parse(calls.find((c) => c.method === "POST")!.body!).data.custom_id).toBe("retry:2");
+    const nested = bot();
+    await callTool(nested.client, "click_button", { channel_id: CHANNEL, message_id: MESSAGE, expected_author: BOT.username, button: "Nested" });
+    expect(JSON.parse(nested.calls.find((c) => c.method === "POST")!.body!).data.custom_id).toBe("nested:1");
+  });
+
+  it("chooses menu options by label and validates counts", async () => {
+    const { client, calls } = bot();
+    const ok = await callTool(client, "select_option", { channel_id: CHANNEL, message_id: MESSAGE, expected_author: BOT.username, select: "choose a role", values: ["gamer", "r2"] });
+    expect(ok.isError).toBeFalsy();
+    expect(JSON.parse(calls.find((c) => c.method === "POST")!.body!).data).toEqual({ component_type: 3, custom_id: "role:pick", values: ["r1", "r2"] });
+
+    for (const [values, expected] of [
+      [["Nonexistent"], "is not an option"],
+      [["r1", "r2", "r3"], "takes 1 to 2"],
+    ] as [string[], string][]) {
+      const refused = bot();
+      const result = await callTool(refused.client, "select_option", { channel_id: CHANNEL, message_id: MESSAGE, expected_author: BOT.username, select: "role:pick", values });
+      expect(result.content[0]!.text).toContain(expected);
+      expect(refused.calls.some((c) => c.method === "POST")).toBe(false);
+    }
+  });
+
+  it("reports a Discord refusal of the interaction clearly", async () => {
+    const { client } = bot((c) => {
+      if (c.method === "POST") return json({ code: 50035, message: "Invalid Form Body", errors: { session_id: { _errors: [{ message: "Invalid session" }] } } }, 400);
+      if (c.url.includes("/messages/")) return json(withButtons);
+      return json({ id: CHANNEL, type: 0, guild_id: GUILD });
+    });
+    const result = await callTool(client, "click_button", { channel_id: CHANNEL, message_id: MESSAGE, expected_author: BOT.username, button: "ticket:open" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("session_id");
+  });
+});
