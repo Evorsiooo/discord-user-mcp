@@ -59,15 +59,16 @@ const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: 
 interface Linked {
   notes: string[];
   todos: number[];
+  reminders: number[];
 }
 
 /** "a.md, b.md; to-dos 3, 5" for one item's linked notes and to-dos. */
-const describeLinked = (entry: Linked): string => [entry.notes.length ? entry.notes.join(", ") : "", entry.todos.length ? `to-dos ${entry.todos.join(", ")}` : ""].filter(Boolean).join("; ");
+const describeLinked = (entry: Linked): string => [entry.notes.length ? entry.notes.join(", ") : "", entry.todos.length ? `to-dos ${entry.todos.join(", ")}` : "", entry.reminders.length ? `reminders ${entry.reminders.join(", ")}` : ""].filter(Boolean).join("; ");
 
 /** Merges several lookups of the same thing (a channel id may be a channel or a DM). */
 const mergeLinked = (...entries: (Linked | undefined)[]): Linked | undefined => {
   const found = entries.filter((e): e is Linked => e !== undefined);
-  return found.length ? { notes: [...new Set(found.flatMap((e) => e.notes))], todos: [...new Set(found.flatMap((e) => e.todos))] } : undefined;
+  return found.length ? { notes: [...new Set(found.flatMap((e) => e.notes))], todos: [...new Set(found.flatMap((e) => e.todos))], reminders: [...new Set(found.flatMap((e) => e.reminders))] } : undefined;
 };
 
 type ToolResult = {
@@ -177,7 +178,7 @@ const INTERACTION_ANNOTATIONS = { readOnlyHint: false, destructiveHint: true, id
 
 export function createServer(discord: DiscordClient, notifier?: NotifierApi, notes?: NotesApi): McpServer {
   const server = new McpServer(
-    { name: "discord-user-mcp", version: "1.6.0" },
+    { name: "discord-user-mcp", version: "1.7.0" },
     notifier || notes ? { instructions: [notifier && NOTIFICATION_GUIDE, notes && NOTES_GUIDE].filter(Boolean).join("\n\n") } : undefined,
   );
 
@@ -686,6 +687,46 @@ function registerNotificationTools(server: McpServer, notifier: NotifierApi): vo
   );
 
   server.registerTool(
+    "remind",
+    {
+      title: "Set a reminder",
+      description:
+        "Schedule a note to yourself: at the chosen time a new Claude task is started with this text. It needs no confirmation and no schedule editing, so use it for things like asking someone something at 10am. Give at (ISO 8601 with a time zone offset, e.g. 2026-12-24T10:00:00+01:00; the user's time zone is not known to this server, so use in_minutes if unsure) or in_minutes. repeat can be daily or weekly (the same clock time each time). links point at what it concerns. Text is flattened to one line of at most 500 characters: put detail in a note and link it. At most 100 pending reminders and 24 reminder tasks a day.",
+      inputSchema: {
+        text: z.string().min(1).max(1000),
+        at: z.string().max(40).optional(),
+        in_minutes: z.number().min(1).max(527040).optional(),
+        repeat: z.enum(["none", "daily", "weekly"]).optional(),
+        links: z.array(linkSchema).max(20).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    (input) => run(async () => text(JSON.stringify(await notifier.addReminder(input)))),
+  );
+
+  server.registerTool(
+    "list_reminders",
+    {
+      title: "List reminders",
+      description: "Pending reminders, soonest first, with their ids and links. Pass link to see only those tied to one server, channel, DM, user, message, note, to-do or reminder.",
+      inputSchema: { link: linkSchema.optional() },
+      annotations: { ...READ_ONLY, openWorldHint: false },
+    },
+    ({ link }) => run(async () => text(JSON.stringify(await notifier.listReminders({ link })))),
+  );
+
+  server.registerTool(
+    "cancel_reminder",
+    {
+      title: "Cancel a reminder",
+      description: "Delete a pending reminder by id.",
+      inputSchema: { reminder_id: z.number().int().min(1) },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    ({ reminder_id }) => run(async () => text((await notifier.cancelReminder(reminder_id)) ? `Reminder ${reminder_id} cancelled.` : `No reminder ${reminder_id}.`)),
+  );
+
+  server.registerTool(
     "test_notification",
     {
       title: "Send a test notification",
@@ -698,7 +739,7 @@ function registerNotificationTools(server: McpServer, notifier: NotifierApi): vo
 }
 
 const linkSchema = z.object({
-  kind: z.enum(["server", "channel", "dm", "user", "message", "note", "todo"]).describe("What is linked: server (guild id), channel (channel or thread id), dm (DM channel id), user (user id), message (\"channel_id/message_id\"), note (its path) or todo (its number)"),
+  kind: z.enum(["server", "channel", "dm", "user", "message", "note", "todo", "reminder"]).describe("What is linked: server (guild id), channel (channel or thread id), dm (DM channel id), user (user id), message (\"channel_id/message_id\"), note (its path), todo (its number) or reminder (its number)"),
   id: z.string().min(1).max(120).describe("The id, path or number for that kind"),
 });
 
@@ -709,7 +750,7 @@ function registerNotesTools(server: McpServer, notes: NotesApi): void {
     {
       title: "Save a note",
       description:
-        "Create or change a markdown note, named like a file (people/alice.md; .md is added if missing). Give content to create or replace it (with append=true, add to the end instead), or old_text and new_text to edit one passage in place. links ties the note to servers, channels, DMs, users, messages, other notes or to-dos, so it is listed whenever those come up; passing links replaces the existing ones, and [] removes them. pinned notes sort first.",
+        "Create or change a markdown note, named like a file (people/alice.md; .md is added if missing). Give content to create or replace it (with append=true, add to the end instead), or old_text and new_text to edit one passage in place. links ties the note to servers, channels, DMs, users, messages, reminders, other notes or to-dos, so it is listed whenever those come up; passing links replaces the existing ones, and [] removes them. pinned notes sort first.",
       inputSchema: {
         path: z.string().min(1).max(120),
         content: z.string().max(100_000).optional(),
@@ -768,7 +809,7 @@ function registerNotesTools(server: McpServer, notes: NotesApi): void {
     {
       title: "Add a to-do",
       description:
-        "Add something to handle later. Optional due (ISO 8601, e.g. 2026-12-24 or 2026-12-24T18:00:00+01:00) and links to whatever it concerns (servers, channels, DMs, users, messages, notes, other to-dos), for example a note holding the detail. Nothing triggers at the due time: to-dos are looked at when a task or chat runs, and open ones are counted in every notification.",
+        "Add something to handle later. Optional due (ISO 8601, e.g. 2026-12-24 or 2026-12-24T18:00:00+01:00) and links to whatever it concerns (servers, channels, DMs, users, messages, notes, reminders, other to-dos), for example a note holding the detail. Nothing triggers at the due time: to-dos are looked at when a task or chat runs, and open ones are counted in every notification.",
       inputSchema: {
         text: z.string().min(1).max(1000),
         due: z.string().max(40).optional(),

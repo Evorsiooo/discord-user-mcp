@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { createMcpHandler } from "agents/mcp/server";
 import { DiscordClient } from "../src/discord";
 import { NotesError, NotesStore, normalizePath } from "../src/notes/store";
+import { NotifierCore, type DiscordLike } from "../src/notify/core";
 import type { SqlLike } from "../src/notify/core";
 import { createServer } from "../src/tools";
 
@@ -10,7 +11,7 @@ const CH = "111111111111111111";
 const USER = "222222222222222222";
 const MSG = "333333333333333333";
 
-function store(now = () => 1_800_000_000_000) {
+function shared(_now = () => 1_800_000_000_000) {
   const db = new DatabaseSync(":memory:");
   const sql: SqlLike = {
     exec(query, ...bindings) {
@@ -20,7 +21,11 @@ function store(now = () => 1_800_000_000_000) {
       return { toArray: () => [] };
     },
   };
-  return new NotesStore(sql, now);
+  return sql;
+}
+
+function store(now = () => 1_800_000_000_000) {
+  return new NotesStore(shared(now), now);
 }
 
 describe("notes", () => {
@@ -68,8 +73,8 @@ describe("notes", () => {
     const todo = n.addTodo({ text: "Reply to Alice", links: [{ kind: "note", id: "people/alice" }, { kind: "message", id: `${CH}/${MSG}` }] }) as { id: number };
     n.saveNote({ path: "projects/trip", links: [{ kind: "note", id: "people/alice" }, { kind: "channel", id: CH }, { kind: "todo", id: String(todo.id) }] });
 
-    expect(n.linkedItems([{ kind: "user", id: USER }])["user:" + USER]).toEqual({ notes: ["people/alice.md"], todos: [] });
-    expect(n.linkedItems([{ kind: "message", id: `${CH}/${MSG}` }])[`message:${CH}/${MSG}`]).toEqual({ notes: ["people/alice.md"], todos: [todo.id] });
+    expect(n.linkedItems([{ kind: "user", id: USER }])["user:" + USER]).toEqual({ notes: ["people/alice.md"], todos: [], reminders: [] });
+    expect(n.linkedItems([{ kind: "message", id: `${CH}/${MSG}` }])[`message:${CH}/${MSG}`]).toEqual({ notes: ["people/alice.md"], todos: [todo.id], reminders: [] });
     expect(n.readNote("people/alice")).toMatchObject({ linked_from: { notes: ["projects/trip.md"], todos: [todo.id] } });
     expect(n.listNotes({ link: { kind: "todo", id: String(todo.id) } }).map((x) => x.path)).toEqual(["projects/trip.md"]);
     expect(n.listTodos({ link: { kind: "message", id: `${CH}/${MSG}` } })).toHaveLength(1);
@@ -153,5 +158,49 @@ describe("notes in tools", () => {
     expect(bad.content[0]!.text).toContain("not found");
     const todo = await call("add_todo", { text: "do it", due: "2027-03-01", links: [{ kind: "note", id: "ideas" }] }, n);
     expect(JSON.parse(todo.content[0]!.text)).toMatchObject({ id: 1, links: [{ kind: "note", id: "ideas.md" }] });
+  });
+});
+
+
+describe("reminders linked with everything", () => {
+  it("links both ways with notes, to-dos and Discord items, and cleans up when fired or cancelled", async () => {
+    let t = 1_800_000_000_000;
+    const sql = shared();
+    const notes = new NotesStore(sql, () => t);
+    const fired: string[] = [];
+    const never = async () => {
+      throw new Error("no Discord calls expected");
+    };
+    const core = new NotifierCore(sql, {
+      discord: { getChannel: never, getSelf: never, listGuilds: never, listGuildChannels: never, listDmChannels: never, listMessages: never } as unknown as DiscordLike,
+      fire: async (text) => void fired.push(text),
+      now: () => t,
+    });
+    notes.saveNote({ path: "people/sam", content: "Sam" });
+    const todo = notes.addTodo({ text: "Ask Sam" }) as { id: number };
+    const reminder = core.addReminder({
+      text: "Ask Sam",
+      in_minutes: 10,
+      links: [{ kind: "note", id: "people/sam" }, { kind: "todo", id: String(todo.id) }, { kind: "user", id: USER }],
+    }) as { id: number };
+    // the todo and a note can point back at the reminder
+    notes.updateTodo({ id: todo.id, links: [{ kind: "reminder", id: String(reminder.id) }] });
+    notes.saveNote({ path: "people/sam", links: [{ kind: "reminder", id: String(reminder.id) }] });
+
+    expect(notes.linkedItems([{ kind: "user", id: USER }])[`user:${USER}`]).toEqual({ notes: [], todos: [], reminders: [reminder.id] });
+    expect(notes.readNote("people/sam")).toMatchObject({ linked_from: { reminders: [reminder.id] } });
+    expect(notes.listNotes({ link: { kind: "reminder", id: String(reminder.id) } }).map((x) => x.path)).toEqual(["people/sam.md"]);
+    expect(notes.listTodos({ link: { kind: "reminder", id: String(reminder.id) } })).toHaveLength(1);
+    expect(core.listReminders({ link: { kind: "todo", id: String(todo.id) } })).toHaveLength(1);
+    expect(core.listReminders({ link: { kind: "user", id: "999999999999999999" } })).toHaveLength(0);
+    expect(() => core.addReminder({ text: "x", in_minutes: 5, links: [{ kind: "reminder", id: String(reminder.id + 1) }] })).toThrow(/itself/);
+
+    t += 11 * 60_000;
+    await core.tick();
+    expect(fired[0]).toContain("[about: note people/sam.md, todo 1, user 222222222222222222]");
+    // fired one-shot reminder: nothing dangling points at it any more
+    expect(notes.readNote("people/sam").links).toEqual([]);
+    expect((notes.listTodos()[0] as { links: unknown[] }).links).toEqual([]);
+    expect(notes.linkedItems([{ kind: "user", id: USER }])).toEqual({});
   });
 });

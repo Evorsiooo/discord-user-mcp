@@ -7,7 +7,7 @@ import type { SqlLike } from "../notify/core";
 export class NotesError extends Error {}
 
 /** Anything an item can point to. A message is "channelId/messageId", a note is its path, a to-do is its number. */
-export type LinkKind = "server" | "channel" | "dm" | "user" | "message" | "note" | "todo";
+export type LinkKind = "server" | "channel" | "dm" | "user" | "message" | "note" | "todo" | "reminder";
 export interface Link {
   kind: LinkKind;
   id: string;
@@ -18,7 +18,7 @@ export const MAX_NOTES = 500;
 const MAX_TODOS_OPEN = 300;
 const CLOSED_TODO_KEEP_S = 30 * 86_400;
 
-const SCHEMA = [
+export const NOTES_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS notes (path TEXT PRIMARY KEY, content TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS note_links (path TEXT NOT NULL, kind TEXT NOT NULL, target_id TEXT NOT NULL, PRIMARY KEY (path, kind, target_id))`,
   `CREATE INDEX IF NOT EXISTS note_links_target ON note_links (kind, target_id)`,
@@ -27,6 +27,8 @@ const SCHEMA = [
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, closed_at INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS todo_links (todo_id INTEGER NOT NULL, kind TEXT NOT NULL, target_id TEXT NOT NULL, PRIMARY KEY (todo_id, kind, target_id))`,
   `CREATE INDEX IF NOT EXISTS todo_links_target ON todo_links (kind, target_id)`,
+  `CREATE TABLE IF NOT EXISTS reminder_links (reminder_id INTEGER NOT NULL, kind TEXT NOT NULL, target_id TEXT NOT NULL, PRIMARY KEY (reminder_id, kind, target_id))`,
+  `CREATE INDEX IF NOT EXISTS reminder_links_target ON reminder_links (kind, target_id)`,
 ];
 
 export interface SaveNoteInput {
@@ -96,8 +98,9 @@ export function normalizeLink(link: Link): Link {
     case "note":
       return { kind: "note", id: normalizePath(id) };
     case "todo":
-      if (!/^\d{1,9}$/.test(id)) throw new NotesError("A to-do link id is the to-do's number.");
-      return { kind: "todo", id: String(Number(id)) };
+    case "reminder":
+      if (!/^\d{1,9}$/.test(id)) throw new NotesError(`A ${link.kind} link id is its number.`);
+      return { kind: link.kind, id: String(Number(id)) };
     default:
       if (!/^\d{17,20}$/.test(id)) throw new NotesError(`A ${link.kind} link id is a Discord id (17 to 20 digits).`);
       return { kind: link.kind, id };
@@ -109,7 +112,7 @@ export class NotesStore {
     private readonly sql: SqlLike,
     private readonly clock: () => number = Date.now,
   ) {
-    for (const statement of SCHEMA) this.sql.exec(statement);
+    for (const statement of NOTES_SCHEMA) this.sql.exec(statement);
   }
 
   private now(): number {
@@ -129,8 +132,9 @@ export class NotesStore {
   }
 
   /** Notes and open or closed to-dos that point at a target. */
-  private pointingAt(kind: string, id: string): { notes: string[]; todos: number[] } {
+  private pointingAt(kind: string, id: string): { notes: string[]; todos: number[]; reminders: number[] } {
     return {
+      reminders: this.rows<{ reminder_id: number }>("SELECT reminder_id FROM reminder_links WHERE kind = ? AND target_id = ? ORDER BY reminder_id", kind, id).map((r) => r.reminder_id),
       notes: this.rows<{ path: string }>("SELECT path FROM note_links WHERE kind = ? AND target_id = ? ORDER BY path", kind, id).map((r) => r.path),
       todos: this.rows<{ todo_id: number }>("SELECT todo_id FROM todo_links WHERE kind = ? AND target_id = ? ORDER BY todo_id", kind, id).map((r) => r.todo_id),
     };
@@ -182,7 +186,7 @@ export class NotesStore {
     const note = this.rows<NoteRow>("SELECT * FROM notes WHERE path = ?", path)[0];
     if (!note) throw new NotesError(`No note ${path}. Use list_notes to see what exists.`);
     const back = this.pointingAt("note", path);
-    return { path, pinned: Boolean(note.pinned), links: this.linksOf(path), ...((back.notes.length || back.todos.length) && { linked_from: back }), created: iso(note.created_at), updated: iso(note.updated_at), content: note.content };
+    return { path, pinned: Boolean(note.pinned), links: this.linksOf(path), ...((back.notes.length || back.todos.length || back.reminders.length) && { linked_from: back }), created: iso(note.created_at), updated: iso(note.updated_at), content: note.content };
   }
 
   /** Lists notes (no filter lists them all), pinned first then most recently changed. */
@@ -226,15 +230,16 @@ export class NotesStore {
     this.sql.exec("DELETE FROM notes WHERE path = ?", path);
     this.sql.exec("DELETE FROM note_links WHERE kind = 'note' AND target_id = ?", path);
     this.sql.exec("DELETE FROM todo_links WHERE kind = 'note' AND target_id = ?", path);
+    this.sql.exec("DELETE FROM reminder_links WHERE kind = 'note' AND target_id = ?", path);
     return found;
   }
 
   /** Notes and to-dos linked to each of these servers, channels, DMs, users or messages, keyed "kind:id". */
-  linkedItems(refs: Link[]): Record<string, { notes: string[]; todos: number[] }> {
-    const out: Record<string, { notes: string[]; todos: number[] }> = {};
+  linkedItems(refs: Link[]): Record<string, { notes: string[]; todos: number[]; reminders: number[] }> {
+    const out: Record<string, { notes: string[]; todos: number[]; reminders: number[] }> = {};
     for (const ref of refs.slice(0, 300)) {
       const found = this.pointingAt(ref.kind, ref.id);
-      if (found.notes.length || found.todos.length) out[`${ref.kind}:${ref.id}`] = found;
+      if (found.notes.length || found.todos.length || found.reminders.length) out[`${ref.kind}:${ref.id}`] = found;
     }
     return out;
   }
@@ -254,6 +259,7 @@ export class NotesStore {
     for (const old of this.rows<{ id: number }>("SELECT id FROM todos WHERE status != 'open' AND closed_at > 0 AND closed_at < ?", now - CLOSED_TODO_KEEP_S)) {
       this.sql.exec("DELETE FROM todo_links WHERE todo_id = ? OR (kind = 'todo' AND target_id = ?)", old.id, String(old.id));
       this.sql.exec("DELETE FROM note_links WHERE kind = 'todo' AND target_id = ?", String(old.id));
+      this.sql.exec("DELETE FROM reminder_links WHERE kind = 'todo' AND target_id = ?", String(old.id));
       this.sql.exec("DELETE FROM todos WHERE id = ?", old.id);
     }
     this.sql.exec("INSERT INTO todos (text, due_at, created_at, updated_at) VALUES (?, ?, ?, ?)", text, due, now, now);

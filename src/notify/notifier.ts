@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { DiscordClient } from "../discord";
-import { NotifierCore, type BoostInput, type SqlLike, type WatchInput } from "./core";
+import { NotifierCore, type BoostInput, type ReminderInput, type SqlLike, type WatchInput } from "./core";
 import { NotesStore, type Link, type SaveNoteInput, type TodoInput, type TodoUpdate } from "../notes/store";
 import { routineFire, type RoutineEnv } from "./routine";
 
@@ -38,6 +38,15 @@ export class Notifier extends DurableObject<NotifierEnv> {
   }
   clearBoost(id: number) {
     return this.core.clearBoost(id);
+  }
+  addReminder(input: ReminderInput) {
+    return this.core.addReminder(input);
+  }
+  listReminders(options?: { link?: Link }) {
+    return this.core.listReminders(options);
+  }
+  cancelReminder(id: number) {
+    return this.core.cancelReminder(id);
   }
   removeWatch(id: number) {
     return this.core.removeWatch(id);
