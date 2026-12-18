@@ -51,6 +51,16 @@ export interface WatchInput {
   max_check_minutes?: number;
   /** Random margin: each check happens up to this many minutes early or late (0 = exactly on schedule). */
   jitter_minutes?: number;
+  /** Temporary watch: removed by itself after this many minutes (up to 30 days). */
+  remove_after_minutes?: number;
+}
+
+export interface BoostInput {
+  watch_id: number;
+  /** Interval while boosted; can be shorter (expecting a reply) or longer (relax) than normal. */
+  check_every_minutes: number;
+  for_minutes?: number;
+  until_notification?: boolean;
 }
 
 export interface Deps {
@@ -94,6 +104,10 @@ interface WatchRow {
   max_s: number;
   jitter_s: number;
   current_s: number;
+  boost_s: number;
+  boost_until: number;
+  boost_notif: number;
+  expires_at: number;
 }
 
 interface CursorRow {
@@ -151,7 +165,7 @@ export class NotifierCore {
     this.random = deps.random ?? Math.random;
     for (const statement of SCHEMA) this.sql.exec(statement);
     // Columns added after the first release; ignore "duplicate column" on later starts.
-    for (const column of ["adaptive INTEGER NOT NULL DEFAULT 0", "min_s INTEGER NOT NULL DEFAULT 0", "max_s INTEGER NOT NULL DEFAULT 0", "jitter_s INTEGER NOT NULL DEFAULT 0", "current_s INTEGER NOT NULL DEFAULT 0"]) {
+    for (const column of ["adaptive INTEGER NOT NULL DEFAULT 0", "min_s INTEGER NOT NULL DEFAULT 0", "max_s INTEGER NOT NULL DEFAULT 0", "jitter_s INTEGER NOT NULL DEFAULT 0", "current_s INTEGER NOT NULL DEFAULT 0", "boost_s INTEGER NOT NULL DEFAULT 0", "boost_until INTEGER NOT NULL DEFAULT 0", "boost_notif INTEGER NOT NULL DEFAULT 0", "expires_at INTEGER NOT NULL DEFAULT 0"]) {
       try {
         this.sql.exec(`ALTER TABLE watches ADD COLUMN ${column}`);
       } catch {
@@ -204,6 +218,10 @@ export class NotifierCore {
       if (minS > maxS) throw new NotifierError("min_check_minutes cannot be larger than max_check_minutes.");
       if (input.check_every_minutes !== undefined && (checkEvery < minS || checkEvery > maxS)) minS = Math.min(minS, checkEvery), maxS = Math.max(maxS, checkEvery);
     }
+    if (input.remove_after_minutes !== undefined && (!Number.isFinite(input.remove_after_minutes) || input.remove_after_minutes < 5 || input.remove_after_minutes > 43_200)) {
+      throw new NotifierError("remove_after_minutes must be between 5 and 43200 (30 days).");
+    }
+    const expiresAt = input.remove_after_minutes === undefined ? (existing?.expires_at ?? 0) : now + Math.round(input.remove_after_minutes * 60);
     const jitterS = input.jitter_minutes === undefined ? (existing?.jitter_s ?? 0) : Math.round(input.jitter_minutes * 60);
     if (jitterS < 0 || jitterS > 43_200) throw new NotifierError("jitter_minutes must be between 0 and 720.");
     // Where the interval starts: the base interval, kept inside the bounds when adaptive.
@@ -212,10 +230,10 @@ export class NotifierCore {
     if (existing) {
       this.sql.exec(
         `UPDATE watches SET check_every_s = ?, mode = ?, quiet_s = ?, digest_every_s = ?, mentions_only = ?, ignore_bots = ?, max_per_day = ?,
-           adaptive = ?, min_s = ?, max_s = ?, jitter_s = ?, current_s = ?,
+           adaptive = ?, min_s = ?, max_s = ?, jitter_s = ?, current_s = ?, expires_at = ?,
            next_check_at = MIN(next_check_at, ?), digest_next_at = CASE WHEN ? = 'digest' AND digest_next_at = 0 THEN ? ELSE digest_next_at END
          WHERE id = ?`,
-        checkEvery, mode, quiet, digestEvery, +mentionsOnly, +ignoreBots, maxPerDay, +adaptive, minS, maxS, jitterS, startS, now + startS, mode, now + digestEvery, existing.id,
+        checkEvery, mode, quiet, digestEvery, +mentionsOnly, +ignoreBots, maxPerDay, +adaptive, minS, maxS, jitterS, startS, expiresAt, now + startS, mode, now + digestEvery, existing.id,
       );
       return this.describe(this.rows<WatchRow>("SELECT * FROM watches WHERE id = ?", existing.id)[0]!);
     }
@@ -251,16 +269,40 @@ export class NotifierCore {
 
     this.sql.exec(
       `INSERT INTO watches (kind, target_id, label, guild_id, check_every_s, mode, quiet_s, digest_every_s, digest_next_at, mentions_only, ignore_bots,
-         max_per_day, created_at, next_check_at, baselined, adaptive, min_s, max_s, jitter_s, current_s)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+         max_per_day, created_at, next_check_at, baselined, adaptive, min_s, max_s, jitter_s, current_s, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
       input.kind, input.id, label, guildId, checkEvery, mode, quiet, digestEvery, mode === "digest" ? now + digestEvery : 0, +mentionsOnly, +ignoreBots, maxPerDay,
-      now, now + startS, +adaptive, minS, maxS, jitterS, startS,
+      now, now + startS, +adaptive, minS, maxS, jitterS, startS, expiresAt,
     );
     const row = this.rows<WatchRow>("SELECT * FROM watches WHERE kind = ? AND target_id = ?", input.kind, input.id)[0]!;
     for (const c of cursors) {
       this.sql.exec("INSERT OR REPLACE INTO cursors (watch_id, channel_id, name, last_id) VALUES (?, ?, ?, ?)", row.id, c.channel_id, c.name, c.last_id);
     }
     return this.describe(row);
+  }
+
+  /** Temporarily check a watch faster (expecting a reply) or slower (relax). It ends on time, or at the next notification, or both. */
+  boost(input: BoostInput) {
+    const now = this.now();
+    const row = this.rows<WatchRow>("SELECT * FROM watches WHERE id = ?", input.watch_id)[0];
+    if (!row) throw new NotifierError(`No watch with id ${input.watch_id}.`);
+    const every = clampSeconds(input.check_every_minutes, 0, "check_every_minutes");
+    if (input.for_minutes === undefined && !input.until_notification) throw new NotifierError("Give for_minutes, until_notification, or both, so the boost ends.");
+    if (input.for_minutes !== undefined && (!Number.isFinite(input.for_minutes) || input.for_minutes < 5 || input.for_minutes > 10_080)) {
+      throw new NotifierError("for_minutes must be between 5 and 10080 (one week).");
+    }
+    // Without a time limit, a boost still ends by itself after a day.
+    const until = now + Math.round((input.for_minutes ?? 1440) * 60);
+    this.sql.exec(
+      "UPDATE watches SET boost_s = ?, boost_until = ?, boost_notif = ?, next_check_at = MIN(next_check_at, ?) WHERE id = ?",
+      every, until, +Boolean(input.until_notification), now + every, row.id,
+    );
+    return this.describe(this.rows<WatchRow>("SELECT * FROM watches WHERE id = ?", row.id)[0]!);
+  }
+
+  clearBoost(id: number): void {
+    if (this.rows("SELECT id FROM watches WHERE id = ?", id).length === 0) throw new NotifierError(`No watch with id ${id}.`);
+    this.sql.exec("UPDATE watches SET boost_s = 0, boost_until = 0, boost_notif = 0, next_check_at = MIN(next_check_at, ?) WHERE id = ?", this.now() + FLOOR_S, id);
   }
 
   removeWatch(id: number): boolean {
@@ -336,6 +378,10 @@ export class NotifierCore {
       check_every_minutes: w.check_every_s / 60,
       ...(w.adaptive && { adaptive: { min_check_minutes: w.min_s / 60, max_check_minutes: w.max_s / 60, current_check_minutes: w.current_s / 60 } }),
       ...(w.jitter_s > 0 && { jitter_minutes: w.jitter_s / 60 }),
+      ...(w.boost_s > 0 && w.boost_until > now && {
+        boost: { check_every_minutes: w.boost_s / 60, until: iso(w.boost_until), ...(w.boost_notif && { or_until_next_notification: true }) },
+      }),
+      ...(w.expires_at > 0 && { removed_at: iso(w.expires_at) }),
       mode: w.mode,
       ...(w.mode === "instant" ? { quiet_minutes: w.quiet_s / 60 } : { digest_every_minutes: w.digest_every_s / 60, next_digest: iso(w.digest_next_at) }),
       mentions_only: Boolean(w.mentions_only),
@@ -365,8 +411,10 @@ export class NotifierCore {
   }
 
   private async tickInner(): Promise<void> {
-    if (this.setting("paused") === "1") return;
     const now = this.now();
+    for (const gone of this.rows<{ id: number }>("SELECT id FROM watches WHERE expires_at > 0 AND expires_at <= ?", now)) this.removeWatch(gone.id);
+    this.sql.exec("UPDATE watches SET boost_s = 0, boost_until = 0, boost_notif = 0 WHERE boost_s > 0 AND boost_until <= ?", now);
+    if (this.setting("paused") === "1") return;
     const due = this.rows<WatchRow>("SELECT * FROM watches WHERE next_check_at <= ? ORDER BY next_check_at", now);
     const ready = this.rows<WatchRow>("SELECT * FROM watches WHERE pend_count > 0 OR (mode = 'digest' AND digest_next_at > 0 AND digest_next_at <= ?)", now);
     if (due.length === 0 && ready.length === 0) return;
@@ -495,8 +543,9 @@ export class NotifierCore {
     }
 
     // Adaptive: halve the interval where messages arrived, grow it by half where nothing did.
-    let interval = watch.adaptive ? watch.current_s || watch.check_every_s : watch.check_every_s;
-    if (watch.adaptive && !leftover) {
+    const boosted = watch.boost_s > 0 && watch.boost_until > now;
+    let interval = boosted ? watch.boost_s : watch.adaptive ? watch.current_s || watch.check_every_s : watch.check_every_s;
+    if (watch.adaptive && !boosted && !leftover) {
       interval = activity > 0 ? Math.round(interval / 2) : Math.round(interval * 1.5);
       interval = Math.min(watch.max_s, Math.max(watch.min_s, interval));
       this.sql.exec("UPDATE watches SET current_s = ? WHERE id = ?", interval, watch.id);
@@ -570,6 +619,7 @@ export class NotifierCore {
     for (const w of included) {
       const firesToday = w.fires_day === today ? w.fires_today : 0;
       this.clearPending(w.id);
+      if (w.boost_notif) this.sql.exec("UPDATE watches SET boost_s = 0, boost_until = 0, boost_notif = 0 WHERE id = ?", w.id);
       this.sql.exec(
         "UPDATE watches SET last_fired_at = ?, fires_day = ?, fires_today = ?, digest_next_at = CASE WHEN mode = 'digest' THEN ? ELSE digest_next_at END WHERE id = ?",
         now, today, firesToday + 1, now + w.digest_every_s, w.id,

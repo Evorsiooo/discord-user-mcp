@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { DiscordClient } from "../discord";
-import { NotifierCore, type SqlLike, type WatchInput } from "./core";
+import { NotifierCore, type BoostInput, type SqlLike, type WatchInput } from "./core";
 import { routineFire, type RoutineEnv } from "./routine";
 
 interface NotifierEnv extends RoutineEnv {
@@ -27,6 +27,12 @@ export class Notifier extends DurableObject<NotifierEnv> {
   }
   addWatch(input: WatchInput) {
     return this.core.addWatch(input);
+  }
+  boost(input: BoostInput) {
+    return this.core.boost(input);
+  }
+  clearBoost(id: number) {
+    return this.core.clearBoost(id);
   }
   removeWatch(id: number) {
     return this.core.removeWatch(id);

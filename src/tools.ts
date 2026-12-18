@@ -148,7 +148,7 @@ async function describeOutcome(discord: DiscordClient, channel: Channel, before:
 const INTERACTION_ANNOTATIONS = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } as const;
 
 export function createServer(discord: DiscordClient, notifier?: NotifierApi): McpServer {
-  const server = new McpServer({ name: "discord-user-mcp", version: "1.4.0" });
+  const server = new McpServer({ name: "discord-user-mcp", version: "1.5.0" });
 
   server.registerTool(
     "list_guilds",
@@ -541,11 +541,38 @@ function registerNotificationTools(server: McpServer, notifier: NotifierApi): vo
         adaptive: z.boolean().optional().describe("Check more often where messages keep arriving (halves the interval each time) and less often where nothing does (grows it by half), always between min_check_minutes and max_check_minutes"),
         min_check_minutes: z.number().min(5).max(1440).optional().describe("adaptive: shortest interval (default a quarter of check_every_minutes, at least 5)"),
         max_check_minutes: z.number().min(5).max(1440).optional().describe("adaptive: longest interval (default four times check_every_minutes, at most 1440)"),
+        remove_after_minutes: z.number().min(5).max(43200).optional().describe("Temporary watch: remove it automatically after this many minutes (up to 30 days)"),
         jitter_minutes: z.number().min(0).max(720).optional().describe("Randomness: each check happens up to this many minutes early or late, so timing is not exactly on the hour (0 = off). Never makes checks more frequent than every 5 minutes."),
       },
       annotations: WRITE,
     },
     (input) => run(async () => text(JSON.stringify(await notifier.addWatch(input), null, 1))),
+  );
+
+  server.registerTool(
+    "boost",
+    {
+      title: "Check a watch faster or slower for a while",
+      description:
+        "Temporarily change how often one watch is checked, e.g. every 5 minutes while you expect a reply, or much slower to relax. The boost ends after for_minutes (5 to 10080), at the next notification from that watch (until_notification), or whichever comes first; with neither limit set it is refused, and a boost with only until_notification still ends after a day. The 5 minute minimum still applies. Use clear=true to end a boost now.",
+      inputSchema: {
+        watch_id: z.number().int().min(1),
+        check_every_minutes: z.number().min(5).max(1440).optional().describe("Interval while boosted (required unless clear)"),
+        for_minutes: z.number().min(5).max(10080).optional(),
+        until_notification: z.boolean().optional(),
+        clear: z.boolean().optional().describe("End the boost now"),
+      },
+      annotations: WRITE,
+    },
+    ({ watch_id, check_every_minutes, for_minutes, until_notification, clear }) =>
+      run(async () => {
+        if (clear) {
+          await notifier.clearBoost(watch_id);
+          return text(`Boost on watch ${watch_id} cleared.`);
+        }
+        if (check_every_minutes === undefined) return failure("check_every_minutes is required unless clear is true.");
+        return text(JSON.stringify(await notifier.boost({ watch_id, check_every_minutes, for_minutes, until_notification }), null, 1));
+      }),
   );
 
   server.registerTool(

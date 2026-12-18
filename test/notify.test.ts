@@ -298,6 +298,64 @@ describe("adaptive intervals and randomness", () => {
   });
 });
 
+describe("boosts and temporary watches", () => {
+  const w = (core: NotifierCore) => core.status().watches[0] as Record<string, unknown>;
+
+  it("checks faster for a limited time, then goes back to normal", async () => {
+    const { core, state, advance } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 60 });
+    core.boost({ watch_id: 1, check_every_minutes: 5, for_minutes: 20 });
+    state.requests.length = 0;
+    for (let i = 0; i < 4; i++) {
+      advance(300);
+      await core.tick();
+    }
+    expect(state.requests.filter((r) => r.startsWith("messages"))).toHaveLength(4);
+    advance(300);
+    await core.tick();
+    expect(w(core).boost).toBeUndefined();
+    state.requests.length = 0;
+    advance(600);
+    await core.tick();
+    expect(state.requests).toEqual([]); // back to hourly
+  });
+
+  it("ends at the next notification when asked", async () => {
+    const { core, state, advance, post } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 60 });
+    core.boost({ watch_id: 1, check_every_minutes: 5, for_minutes: 600, until_notification: true });
+    advance(300);
+    await core.tick();
+    expect(w(core).boost).toMatchObject({ or_until_next_notification: true });
+    post("c1", msg(sf(1)));
+    advance(300);
+    await core.tick();
+    expect(state.fires).toHaveLength(1);
+    expect(w(core).boost).toBeUndefined();
+  });
+
+  it("can slow a watch down, refuses open-ended or too-fast boosts, and can clear one", async () => {
+    const { core } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 10 });
+    expect(() => core.boost({ watch_id: 1, check_every_minutes: 5 })).toThrow(/ends/);
+    expect(() => core.boost({ watch_id: 1, check_every_minutes: 1, for_minutes: 30 })).toThrow(/between 5/);
+    expect(() => core.boost({ watch_id: 9, check_every_minutes: 5, for_minutes: 30 })).toThrow(/No watch/);
+    core.boost({ watch_id: 1, check_every_minutes: 600, for_minutes: 120 });
+    expect(w(core).boost).toMatchObject({ check_every_minutes: 600 });
+    core.clearBoost(1);
+    expect(w(core).boost).toBeUndefined();
+  });
+
+  it("temporary watches remove themselves", async () => {
+    const { core, advance } = setup();
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 5, remove_after_minutes: 30 });
+    expect(core.status().watches).toHaveLength(1);
+    advance(1900);
+    await core.tick();
+    expect(core.status().watches).toHaveLength(0);
+  });
+});
+
 describe("servers", () => {
   const guild = "700000000000000001";
   it("baselines existing channels and reports only the changed ones", async () => {
