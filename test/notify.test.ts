@@ -492,3 +492,21 @@ describe("notification tools", () => {
     expect(names).not.toContain("watch");
   });
 });
+
+describe("server instructions", () => {
+  it("are sent with a notifier and carry no tool documentation", async () => {
+    const { core } = setup();
+    const discord = new DiscordClient({ token: "t", fetch: async () => new Response("{}") });
+    const handler = createMcpHandler(() => createServer(discord, core), { corsOptions: false });
+    const response = await handler.fetch(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { Host: "localhost", "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } }),
+      }),
+    );
+    const raw = await response.text();
+    expect(raw).toContain("read_messages yourself");
+    expect(raw).toContain("no memory of earlier ones");
+  });
+});
