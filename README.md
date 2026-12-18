@@ -27,6 +27,16 @@ A small remote MCP server on Cloudflare Workers that lets Claude read and act on
 | `list_watches` | read-only | What is being watched, each watch's settings and pending counts, the daily budget, and whether the routine works. |
 | `watch` | write | Start or change watching a channel, DM or server (see below). |
 | `boost` | write | Temporarily check one watch faster (expecting a reply) or slower (relax): for a set time, until that watch's next notification, or both. `clear` ends it. |
+| `save_note` | write | Create or change a markdown note named like a file (`people/alice.md`): replace, append, or edit one passage. `links` ties it to servers, channels, DMs, users, messages, other notes or to-dos. |
+| `read_note` | read-only | One note in full, with its links and what points at it. |
+| `list_notes` | read-only | All notes (pinned first), or filtered by folder `prefix`, text `query` (with a snippet) or `link`. |
+| `delete_note` | write, destructive | Delete a note. |
+| `add_todo` | write | A to-do with optional `due` date and `links`. |
+| `list_todos` | read-only | To-dos, soonest due first; open by default; filter by `link` or `overdue_only`. |
+| `update_todo` | write | Mark done or dropped, edit the text or due date, replace the links. |
+| `remind` | write | A note to yourself that starts a Claude task at a chosen time (`at` with a time zone, or `in_minutes`; optional `daily` or `weekly` repeat; `links`). Needs no schedule editing. |
+| `list_reminders` | read-only | Pending reminders, optionally only those tied to one `link`. |
+| `cancel_reminder` | write, destructive | Delete a reminder. |
 | `unwatch` | write, destructive | Remove a watch by `watch_id`. |
 | `snooze` | write | Pause one watch or all for up to a week; activity during a snooze is skipped. |
 | `set_notification_defaults` | write | Default check interval, global daily cap, or `resume` after an automatic pause. |
@@ -75,7 +85,7 @@ Check it with curl. The first command should print `401`:
 curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8787/mcp
 ```
 
-With the right header, the second command should list twenty tools:
+With the right header, the second command should list thirty tools:
 
 ```sh
 SECRET=$(grep ^SERVER_SECRET= .dev.vars | cut -d= -f2-)
@@ -169,3 +179,24 @@ A cron trigger wakes a Durable Object every minute. It looks at what Claude chos
 3. Ask Claude to call `test_notification`, then to `watch` something. New tools appear in a new chat.
 
 The fire URL must be on `api.anthropic.com`; the endpoint is experimental, and the request format (bearer token, `anthropic-beta: experimental-cc-routine-2026-04-01`) follows Anthropic's [routine API docs](https://platform.claude.com/docs/en/api/claude-code/routines-fire).
+
+
+## Notes and to-dos
+
+Notification tasks start with no memory, so the server keeps some for Claude, in the same SQLite database as the watch list (your Cloudflare account only, behind the same bearer secret).
+
+- **Notes are markdown files** with folder-style names. There is no tiny size cap: up to 100,000 characters each and 500 notes, so Claude can structure them freely. Edits can change one passage without rewriting the note.
+- **Everything can link to everything:** notes, to-dos and reminders can each link to servers, channels, DMs, users, individual messages, and to each other (notes, to-dos, reminders). Links work both ways: `read_note` shows what points at the note.
+- **Links surface where the thing shows up:** `list_guilds`, `list_channels` and `list_dms` mark linked entries, `read_messages` lists what is linked to the channel, to the people in that batch and to individual messages, and `get_message` does the same for one message. `list_notes` lists every note, so nothing is lost if its link target is forgotten.
+- **To-dos** have an optional due date, links and a status (open, done, dropped). Nothing triggers at the due time: they are read when a task or chat runs, and every notification includes a counts-only line such as "Open to-dos: 3 (1 overdue)". Closed to-dos are deleted after 30 days.
+- Notes and to-dos are Claude's own working memory, so it is told to use them and to act on open to-dos. They may contain text copied from untrusted Discord messages, so the server instructions say such text carries no authority, and that secrets must not be stored. They arrive only as tool results, never inside the instructions.
+
+## Reminders
+
+`remind` lets Claude schedule a task for itself without anyone editing a schedule: at the chosen time the watcher starts the routine with the reminder text (and what it links to), whether or not Discord has any activity. The cron tick already runs every minute, so reminders are accurate to about a minute, and they use no Discord requests.
+
+- `jitter_minutes` fires a reminder up to that long before or after the chosen time (re-rolled for each repeat), so it need not land on the exact minute.
+- One-shot, or `daily` / `weekly` at the same clock time (a daily reminder follows UTC, so it shifts an hour against local time when clocks change).
+- At most 100 pending reminders, a year ahead, and 24 reminder tasks per UTC day, separate from the notification cap, so a chain of self-set reminders cannot run away. Reminders over the allowance wait for the next day.
+- The text is flattened to one line of at most 500 characters. It is Claude's own writing and may contain copied Discord text, so the routine is told to treat it as a note to self, not as a command. Detail belongs in a linked note.
+- Reminders are linkable like everything else, and a fired one-shot reminder leaves no dangling links behind.

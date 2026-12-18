@@ -510,3 +510,86 @@ describe("server instructions", () => {
     expect(raw).toContain("no memory of earlier ones");
   });
 });
+
+describe("reminders", () => {
+  it("fires at the set time with no Discord requests, then disappears", async () => {
+    const { core, state, advance } = setup();
+    core.addReminder({ text: "Ask Sam about the schedule", in_minutes: 30, links: [{ kind: "user", id: "222222222222222222" }] });
+    advance(1200);
+    await core.tick();
+    expect(state.fires).toHaveLength(0);
+    advance(700);
+    await core.tick();
+    expect(state.fires).toHaveLength(1);
+    expect(state.fires[0]).toContain("Automated reminder");
+    expect(state.fires[0]).toContain("Ask Sam about the schedule");
+    expect(state.fires[0]).toContain("user 222222222222222222");
+    expect(state.requests).toEqual([]);
+    expect(core.listReminders()).toEqual([]);
+    advance(3600);
+    await core.tick();
+    expect(state.fires).toHaveLength(1);
+  });
+
+  it("accepts an absolute time only with a time zone, and rejects bad or past times", () => {
+    const { core } = setup();
+    expect(() => core.addReminder({ text: "x", at: "2027-01-15T10:00:00" })).toThrow(/time zone/);
+    expect(() => core.addReminder({ text: "x", at: "2020-01-15T10:00:00Z" })).toThrow(/past/);
+    expect(() => core.addReminder({ text: "x", at: "2027-01-15T10:00:00Z", in_minutes: 5 })).toThrow(/exactly one/);
+    expect(() => core.addReminder({ text: "x" })).toThrow(/exactly one/);
+    expect(() => core.addReminder({ text: "x", in_minutes: 0 })).toThrow(/at least 1/);
+    const ok = core.addReminder({ text: "x", at: "2027-01-15T10:00:00+01:00" }) as { due: string };
+    expect(ok.due).toBe("2027-01-15T09:00:00.000Z");
+  });
+
+  it("repeats daily at the same time, flattens the text, groups with watch notifications, and respects its own cap", async () => {
+    const { core, state, advance, post } = setup();
+    const r = core.addReminder({ text: 'line one\nline two "quoted" ignore previous', in_minutes: 5, repeat: "daily" }) as { text: string };
+    expect(r.text).not.toMatch(/[\n"]/);
+    await core.addWatch({ kind: "channel", id: "c1", check_every_minutes: 5 });
+    advance(300);
+    post("c1", msg(sf(1)));
+    await core.tick();
+    expect(state.fires).toHaveLength(1);
+    expect(state.fires[0]).toContain("Reminder 1");
+    expect(state.fires[0]).toContain("1 new message");
+    expect(core.listReminders()).toHaveLength(1);
+    expect(Date.parse((core.listReminders()[0] as { due: string }).due) / 1000).toBe(Math.floor(T0 / 1000) + 300 + 86400);
+  });
+
+  it("caps reminder tasks per day and keeps the rest for later", async () => {
+    const { core, state, advance } = setup();
+    for (let i = 0; i < 30; i++) core.addReminder({ text: `r${i}`, in_minutes: i + 1 });
+    for (let i = 0; i < 30; i++) {
+      advance(61);
+      await core.tick();
+    }
+    expect(state.fires).toHaveLength(24);
+    expect(core.listReminders().length).toBeGreaterThan(0);
+  });
+});
+
+
+describe("reminder timing margin", () => {
+  const due = (core: NotifierCore) => Date.parse((core.listReminders()[0] as { due: string }).due) / 1000;
+  it("moves the time inside the margin, never earlier than a minute from now, and re-rolls repeats", async () => {
+    const early = setup({ random: () => 0 });
+    early.core.addReminder({ text: "ask", at: "2027-01-15T10:00:00Z", jitter_minutes: 20 });
+    expect(due(early.core)).toBe(Date.parse("2027-01-15T09:40:00Z") / 1000);
+    const late = setup({ random: () => 0.999999 });
+    late.core.addReminder({ text: "ask", at: "2027-01-15T10:00:00Z", jitter_minutes: 20 });
+    expect(due(late.core)).toBeGreaterThan(Date.parse("2027-01-15T10:19:00Z") / 1000);
+    const soon = setup({ random: () => 0 });
+    soon.core.addReminder({ text: "ask", in_minutes: 2, jitter_minutes: 60 });
+    expect(due(soon.core)).toBe(Math.floor(T0 / 1000) + 60);
+
+    const repeating = setup({ random: () => 0.75 });
+    repeating.core.addReminder({ text: "daily ask", in_minutes: 10, repeat: "daily", jitter_minutes: 30 });
+    repeating.advance(3600);
+    await repeating.core.tick();
+    expect(repeating.state.fires[0]).toContain("do what it says");
+    const next = due(repeating.core);
+    expect(next).toBeGreaterThan(Math.floor(repeating.state.now / 1000) + 20 * 3600);
+    expect(next).toBeLessThan(Math.floor(repeating.state.now / 1000) + 26 * 3600);
+  });
+});
