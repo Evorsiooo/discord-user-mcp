@@ -178,7 +178,7 @@ const INTERACTION_ANNOTATIONS = { readOnlyHint: false, destructiveHint: true, id
 
 export function createServer(discord: DiscordClient, notifier?: NotifierApi, notes?: NotesApi): McpServer {
   const server = new McpServer(
-    { name: "discord-user-mcp", version: "1.8.0" },
+    { name: "discord-user-mcp", version: "1.9.0" },
     notifier || notes ? { instructions: [notifier && NOTIFICATION_GUIDE, notes && NOTES_GUIDE].filter(Boolean).join("\n\n") } : undefined,
   );
 
@@ -428,7 +428,9 @@ export function createServer(discord: DiscordClient, notifier?: NotifierApi, not
     ({ channel_id, content, reply_to }) =>
       run(async () => {
         const sent = await discord.sendMessage(channel_id, content, reply_to);
-        return text(`Sent message ${sent.id} in channel ${channel_id} at ${sent.timestamp}.`);
+        // Watches that opted in (after_send_check_minutes) check this chat faster for a while. Never fails the send.
+        const boosted = notifier ? await Promise.resolve(notifier.afterSend(channel_id)).catch(() => 0) : 0;
+        return text(`Sent message ${sent.id} in channel ${channel_id} at ${sent.timestamp}.${boosted ? ` Checking this chat faster for a while (${boosted} watch${boosted === 1 ? "" : "es"}).` : ""}`);
       }),
   );
 
@@ -612,6 +614,29 @@ function registerNotificationTools(server: McpServer, notifier: NotifierApi): vo
         max_check_minutes: z.number().min(5).max(1440).optional().describe("adaptive: longest interval (default four times check_every_minutes, at most 1440)"),
         remove_after_minutes: z.number().min(5).max(43200).optional().describe("Temporary watch: remove it automatically after this many minutes (up to 30 days)"),
         jitter_minutes: z.number().min(0).max(720).optional().describe("Randomness: each check happens up to this many minutes early or late, so timing is not exactly on the hour (0 = off). Never makes checks more frequent than every 5 minutes."),
+        group: z.string().min(1).max(32).nullable().optional().describe("Name of a group this watch belongs to, so the whole group can be snoozed, boosted, changed (update_group) or removed together; null leaves its group"),
+        after_send_check_minutes: z.number().min(0).max(1440).optional().describe("After you send a message here, check every this many minutes (5 to 1440; 0 = off) until a notification or after_send_for_minutes, so a reply is noticed quickly"),
+        after_send_for_minutes: z.number().min(5).max(1440).optional().describe("How long that faster checking lasts (default 30)"),
+        active_hours: z
+          .object({
+            timezone: z.string().max(60).describe("IANA name, e.g. Europe/Brussels"),
+            from: z.string().describe("24 hour time, e.g. 09:00"),
+            to: z.string().describe("24 hour time, e.g. 22:00; earlier than from means past midnight"),
+            days: z.array(z.enum(["mon", "tue", "wed", "thu", "fri", "sat", "sun"])).max(7).optional().describe("Days it applies to (default all)"),
+            off_hours_check_minutes: z.number().min(0).max(1440).optional().describe("Outside the window: check this slowly (5 to 1440), or 0 (default) to not check at all"),
+          })
+          .nullable()
+          .optional()
+          .describe("When notifications may fire. Outside the window nothing fires; messages are collected and delivered when it opens. null removes the schedule"),
+        urgent: z
+          .object({
+            mentions: z.boolean().optional().describe("A message that mentions or replies to this account is urgent (not for DMs, where every message is for you)"),
+            user_ids: z.array(z.string()).max(20).optional().describe("Messages from these user ids are urgent"),
+            burst: z.number().int().min(2).max(200).optional().describe("This many new messages waiting at once is urgent"),
+          })
+          .nullable()
+          .optional()
+          .describe("Urgent activity notifies at once, ignoring the quiet period, digest timing, active hours and this watch's daily cap (the global cap still applies). null removes the rules"),
       },
       annotations: WRITE,
     },
@@ -623,9 +648,10 @@ function registerNotificationTools(server: McpServer, notifier: NotifierApi): vo
     {
       title: "Check a watch faster or slower for a while",
       description:
-        "Temporarily change how often one watch is checked, e.g. every 5 minutes while you expect a reply, or much slower to relax. The boost ends after for_minutes (5 to 10080), at the next notification from that watch (until_notification), or whichever comes first; with neither limit set it is refused, and a boost with only until_notification still ends after a day. The 5 minute minimum still applies. Use clear=true to end a boost now. For a conversation that is happening right now, poll with read_messages instead; boost is for waiting on a reply that may come later.",
+        "Temporarily change how often one watch (watch_id) or a whole group is checked, e.g. every 5 minutes while you expect a reply, or much slower to relax. The boost ends after for_minutes (5 to 10080), at the next notification from that watch (until_notification), or whichever comes first; with neither limit set it is refused, and a boost with only until_notification still ends after a day. The 5 minute minimum still applies. Use clear=true to end a boost now. For a conversation that is happening right now, poll with read_messages instead; boost is for waiting on a reply that may come later.",
       inputSchema: {
-        watch_id: z.number().int().min(1),
+        watch_id: z.number().int().min(1).optional(),
+        group: z.string().min(1).max(32).optional().describe("Boost every watch in this group instead of one watch_id"),
         check_every_minutes: z.number().min(5).max(1440).optional().describe("Interval while boosted (required unless clear)"),
         for_minutes: z.number().min(5).max(10080).optional(),
         until_notification: z.boolean().optional(),
@@ -633,14 +659,14 @@ function registerNotificationTools(server: McpServer, notifier: NotifierApi): vo
       },
       annotations: WRITE,
     },
-    ({ watch_id, check_every_minutes, for_minutes, until_notification, clear }) =>
+    ({ watch_id, group, check_every_minutes, for_minutes, until_notification, clear }) =>
       run(async () => {
         if (clear) {
-          await notifier.clearBoost(watch_id);
-          return text(`Boost on watch ${watch_id} cleared.`);
+          await notifier.clearBoost(watch_id, group);
+          return text("Boost cleared.");
         }
         if (check_every_minutes === undefined) return failure("check_every_minutes is required unless clear is true.");
-        return text(JSON.stringify(await notifier.boost({ watch_id, check_every_minutes, for_minutes, until_notification }), null, 1));
+        return text(JSON.stringify(await notifier.boost({ watch_id, group, check_every_minutes, for_minutes, until_notification }), null, 1));
       }),
   );
 
@@ -648,24 +674,76 @@ function registerNotificationTools(server: McpServer, notifier: NotifierApi): vo
     "unwatch",
     {
       title: "Stop watching",
-      description: "Remove a watch by its watch_id (see list_watches). Its pending messages are dropped.",
-      inputSchema: { watch_id: z.number().int().min(1) },
+      description: "Remove a watch by its watch_id (see list_watches), or every watch in a group. Pending messages are dropped.",
+      inputSchema: { watch_id: z.number().int().min(1).optional(), group: z.string().min(1).max(32).optional() },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
-    ({ watch_id }) => run(async () => text((await notifier.removeWatch(watch_id)) ? `Watch ${watch_id} removed.` : `No watch with id ${watch_id}.`)),
+    ({ watch_id, group }) =>
+      run(async () => {
+        if ((watch_id === undefined) === (group === undefined)) return failure("Give exactly one of watch_id and group.");
+        if (group !== undefined) return text(`Removed ${await notifier.removeGroup(group)} watch(es) from group ${group}.`);
+        return text((await notifier.removeWatch(watch_id!)) ? `Watch ${watch_id} removed.` : `No watch with id ${watch_id}.`);
+      }),
+  );
+
+  server.registerTool(
+    "update_group",
+    {
+      title: "Change every watch in a group",
+      description: "Apply the same settings to every watch in a group (set group on watch to build one). Only the fields you give are changed. Use it to retune related channels together, e.g. give a whole project the same quiet hours.",
+      inputSchema: {
+        group: z.string().min(1).max(32),
+        check_every_minutes: z.number().min(5).max(1440).optional().describe("How often to look for new messages, 5 to 1440 minutes (default: the global default, 30)"),
+        mode: z.enum(["instant", "digest"]).optional().describe("instant (default) or digest"),
+        quiet_minutes: z.number().min(0).max(240).optional().describe("instant mode: wait until no new message for this long before notifying (default 0)"),
+        digest_every_minutes: z.number().min(5).max(1440).optional().describe("digest mode: grouped notification interval (default 60)"),
+        mentions_only: z.boolean().optional().describe("Only count messages that mention this account or reply to it (ignored for DMs, where every message counts)"),
+        ignore_bots: z.boolean().optional().describe("Skip messages from bots and webhooks"),
+        max_per_day: z.number().int().min(1).max(50).optional().describe("Most notifications this watch may cause per UTC day (default 10)"),
+        adaptive: z.boolean().optional().describe("Check more often where messages keep arriving (halves the interval each time) and less often where nothing does (grows it by half), always between min_check_minutes and max_check_minutes"),
+        min_check_minutes: z.number().min(5).max(1440).optional().describe("adaptive: shortest interval (default a quarter of check_every_minutes, at least 5)"),
+        max_check_minutes: z.number().min(5).max(1440).optional().describe("adaptive: longest interval (default four times check_every_minutes, at most 1440)"),
+        remove_after_minutes: z.number().min(5).max(43200).optional().describe("Temporary watch: remove it automatically after this many minutes (up to 30 days)"),
+        jitter_minutes: z.number().min(0).max(720).optional().describe("Randomness: each check happens up to this many minutes early or late, so timing is not exactly on the hour (0 = off). Never makes checks more frequent than every 5 minutes."),
+        after_send_check_minutes: z.number().min(0).max(1440).optional().describe("After you send a message here, check every this many minutes (5 to 1440; 0 = off) until a notification or after_send_for_minutes, so a reply is noticed quickly"),
+        after_send_for_minutes: z.number().min(5).max(1440).optional().describe("How long that faster checking lasts (default 30)"),
+        active_hours: z
+          .object({
+            timezone: z.string().max(60).describe("IANA name, e.g. Europe/Brussels"),
+            from: z.string().describe("24 hour time, e.g. 09:00"),
+            to: z.string().describe("24 hour time, e.g. 22:00; earlier than from means past midnight"),
+            days: z.array(z.enum(["mon", "tue", "wed", "thu", "fri", "sat", "sun"])).max(7).optional().describe("Days it applies to (default all)"),
+            off_hours_check_minutes: z.number().min(0).max(1440).optional().describe("Outside the window: check this slowly (5 to 1440), or 0 (default) to not check at all"),
+          })
+          .nullable()
+          .optional()
+          .describe("When notifications may fire. Outside the window nothing fires; messages are collected and delivered when it opens. null removes the schedule"),
+        urgent: z
+          .object({
+            mentions: z.boolean().optional().describe("A message that mentions or replies to this account is urgent (not for DMs, where every message is for you)"),
+            user_ids: z.array(z.string()).max(20).optional().describe("Messages from these user ids are urgent"),
+            burst: z.number().int().min(2).max(200).optional().describe("This many new messages waiting at once is urgent"),
+          })
+          .nullable()
+          .optional()
+          .describe("Urgent activity notifies at once, ignoring the quiet period, digest timing, active hours and this watch's daily cap (the global cap still applies). null removes the rules"),
+      },
+      annotations: WRITE,
+    },
+    ({ group, ...settings }) => run(async () => text(JSON.stringify(await notifier.updateGroup(group, settings), null, 1))),
   );
 
   server.registerTool(
     "snooze",
     {
       title: "Snooze notifications",
-      description: "Pause notifications for one watch (watch_id) or all of them for a number of minutes, up to a week. Activity during the snooze is skipped, not saved for later. Pass 0 minutes to end a snooze.",
-      inputSchema: { minutes: z.number().int().min(0).max(10080), watch_id: z.number().int().min(1).optional() },
+      description: "Pause notifications for one watch (watch_id), a group, or all watches for a number of minutes, up to a week. Activity during the snooze is skipped, not saved for later. Pass 0 minutes to end a snooze.",
+      inputSchema: { minutes: z.number().int().min(0).max(10080), watch_id: z.number().int().min(1).optional(), group: z.string().min(1).max(32).optional() },
       annotations: WRITE,
     },
-    ({ minutes, watch_id }) =>
+    ({ minutes, watch_id, group }) =>
       run(async () => {
-        const n = await notifier.snooze(minutes, watch_id);
+        const n = await notifier.snooze(minutes, watch_id, group);
         return text(minutes === 0 ? `Snooze ended on ${n} watch(es).` : `Snoozed ${n} watch(es) for ${minutes} minutes.`);
       }),
   );

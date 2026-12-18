@@ -5,6 +5,7 @@
 import type { Channel, Message, User } from "../discord";
 import { compareSnowflakes, snowflakeTime } from "../format";
 import { NOTES_SCHEMA, normalizeLink, type Link } from "../notes/store";
+import { DAY_NAMES, daysMask, describeWindow, inWindow, nextOpen, parseClock, validTimeZone, type DayName, type Window } from "./schedule";
 
 export interface SqlLike {
   exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] };
@@ -56,10 +57,20 @@ export interface WatchInput {
   jitter_minutes?: number;
   /** Temporary watch: removed by itself after this many minutes (up to 30 days). */
   remove_after_minutes?: number;
+  /** Name of a group this watch belongs to (null removes it from its group). */
+  group?: string | null;
+  /** After you send a message here, check every this many minutes (0 = off) until a notification or after_send_for_minutes. */
+  after_send_check_minutes?: number;
+  after_send_for_minutes?: number;
+  /** When notifications may fire; null removes the schedule. */
+  active_hours?: { timezone: string; from: string; to: string; days?: DayName[]; off_hours_check_minutes?: number } | null;
+  /** Fire at once, ignoring quiet period, digest timing, schedule and the per-watch cap; null removes the rules. */
+  urgent?: { mentions?: boolean; user_ids?: string[]; burst?: number } | null;
 }
 
 export interface BoostInput {
-  watch_id: number;
+  watch_id?: number;
+  group?: string;
   /** Interval while boosted; can be shorter (expecting a reply) or longer (relax) than normal. */
   check_every_minutes: number;
   for_minutes?: number;
@@ -104,6 +115,18 @@ interface WatchRow {
   pend_last_at: number;
   baselined: number;
   note: string | null;
+  group_name: string | null;
+  ab_s: number;
+  ab_for_s: number;
+  sch_tz: string | null;
+  sch_from: number;
+  sch_to: number;
+  sch_days: number;
+  sch_off_s: number;
+  urgent_mentions: number;
+  urgent_users: string;
+  urgent_burst: number;
+  urgent: number;
   adaptive: number;
   min_s: number;
   max_s: number;
@@ -198,6 +221,17 @@ export class NotifierCore {
     this.summary = deps.summary ?? (() => null);
     // The link tables are shared with the notes store, so reminders can be cleaned up on their own in tests.
     for (const statement of [...NOTES_SCHEMA, ...SCHEMA]) this.sql.exec(statement);
+    for (const column of [
+      "group_name TEXT", "ab_s INTEGER NOT NULL DEFAULT 0", "ab_for_s INTEGER NOT NULL DEFAULT 1800", "sch_tz TEXT", "sch_from INTEGER NOT NULL DEFAULT 0",
+      "sch_to INTEGER NOT NULL DEFAULT 0", "sch_days INTEGER NOT NULL DEFAULT 127", "sch_off_s INTEGER NOT NULL DEFAULT 0", "urgent_mentions INTEGER NOT NULL DEFAULT 0",
+      "urgent_users TEXT NOT NULL DEFAULT '[]'", "urgent_burst INTEGER NOT NULL DEFAULT 0", "urgent INTEGER NOT NULL DEFAULT 0",
+    ]) {
+      try {
+        this.sql.exec(`ALTER TABLE watches ADD COLUMN ${column}`);
+      } catch {
+        // already present
+      }
+    }
     for (const column of ["base_at INTEGER NOT NULL DEFAULT 0", "jitter_s INTEGER NOT NULL DEFAULT 0"]) {
       try {
         this.sql.exec(`ALTER TABLE reminders ADD COLUMN ${column}`);
@@ -276,6 +310,7 @@ export class NotifierCore {
          WHERE id = ?`,
         checkEvery, mode, quiet, digestEvery, +mentionsOnly, +ignoreBots, maxPerDay, +adaptive, minS, maxS, jitterS, startS, expiresAt, now + startS, mode, now + digestEvery, existing.id,
       );
+      this.applyExtras(existing.id, input, existing);
       return this.describe(this.rows<WatchRow>("SELECT * FROM watches WHERE id = ?", existing.id)[0]!);
     }
 
@@ -316,17 +351,25 @@ export class NotifierCore {
       now, now + startS, +adaptive, minS, maxS, jitterS, startS, expiresAt,
     );
     const row = this.rows<WatchRow>("SELECT * FROM watches WHERE kind = ? AND target_id = ?", input.kind, input.id)[0]!;
+    this.applyExtras(row.id, input, undefined);
     for (const c of cursors) {
       this.sql.exec("INSERT OR REPLACE INTO cursors (watch_id, channel_id, name, last_id) VALUES (?, ?, ?, ?)", row.id, c.channel_id, c.name, c.last_id);
     }
-    return this.describe(row);
+    return this.describe(this.rows<WatchRow>("SELECT * FROM watches WHERE id = ?", row.id)[0]!);
   }
 
-  /** Temporarily check a watch faster (expecting a reply) or slower (relax). It ends on time, or at the next notification, or both. */
+  /** The watches a call refers to: one by id, or every member of a group. */
+  private resolve(id: number | undefined, group: string | undefined): WatchRow[] {
+    if ((id === undefined) === (group === undefined)) throw new NotifierError("Give exactly one of watch_id and group.");
+    const rows = id !== undefined ? this.rows<WatchRow>("SELECT * FROM watches WHERE id = ?", id) : this.rows<WatchRow>("SELECT * FROM watches WHERE group_name = ? ORDER BY id", sanitizeGroup(group!));
+    if (rows.length === 0) throw new NotifierError(id !== undefined ? `No watch with id ${id}.` : `No watches in group ${group}.`);
+    return rows;
+  }
+
+  /** Temporarily check a watch (or a whole group) faster (expecting a reply) or slower (relax). It ends on time, or at the next notification, or both. */
   boost(input: BoostInput) {
     const now = this.now();
-    const row = this.rows<WatchRow>("SELECT * FROM watches WHERE id = ?", input.watch_id)[0];
-    if (!row) throw new NotifierError(`No watch with id ${input.watch_id}.`);
+    const rows = this.resolve(input.watch_id, input.group);
     const every = clampSeconds(input.check_every_minutes, 0, "check_every_minutes");
     if (input.for_minutes === undefined && !input.until_notification) throw new NotifierError("Give for_minutes, until_notification, or both, so the boost ends.");
     if (input.for_minutes !== undefined && (!Number.isFinite(input.for_minutes) || input.for_minutes < 5 || input.for_minutes > 10_080)) {
@@ -334,16 +377,103 @@ export class NotifierCore {
     }
     // Without a time limit, a boost still ends by itself after a day.
     const until = now + Math.round((input.for_minutes ?? 1440) * 60);
-    this.sql.exec(
-      "UPDATE watches SET boost_s = ?, boost_until = ?, boost_notif = ?, next_check_at = MIN(next_check_at, ?) WHERE id = ?",
-      every, until, +Boolean(input.until_notification), now + every, row.id,
-    );
-    return this.describe(this.rows<WatchRow>("SELECT * FROM watches WHERE id = ?", row.id)[0]!);
+    for (const row of rows) {
+      this.sql.exec(
+        "UPDATE watches SET boost_s = ?, boost_until = ?, boost_notif = ?, next_check_at = MIN(next_check_at, ?) WHERE id = ?",
+        every, until, +Boolean(input.until_notification), now + every, row.id,
+      );
+    }
+    const done = rows.map((r) => this.describe(this.rows<WatchRow>("SELECT * FROM watches WHERE id = ?", r.id)[0]!));
+    return input.watch_id !== undefined ? done[0]! : done;
   }
 
-  clearBoost(id: number): void {
-    if (this.rows("SELECT id FROM watches WHERE id = ?", id).length === 0) throw new NotifierError(`No watch with id ${id}.`);
-    this.sql.exec("UPDATE watches SET boost_s = 0, boost_until = 0, boost_notif = 0, next_check_at = MIN(next_check_at, ?) WHERE id = ?", this.now() + FLOOR_S, id);
+  clearBoost(id?: number, group?: string): void {
+    for (const row of this.resolve(id, group)) {
+      this.sql.exec("UPDATE watches SET boost_s = 0, boost_until = 0, boost_notif = 0, next_check_at = MIN(next_check_at, ?) WHERE id = ?", this.now() + FLOOR_S, row.id);
+    }
+  }
+
+  /** Apply the same settings to every watch in a group. */
+  async updateGroup(group: string, settings: Omit<WatchInput, "kind" | "id" | "group">) {
+    const rows = this.resolve(undefined, group);
+    const out = [];
+    for (const row of rows) out.push(await this.addWatch({ ...settings, kind: row.kind, id: row.target_id }));
+    return out;
+  }
+
+  /** After Claude sends a message in a channel or DM, watches there that opted in check faster until the next notification. */
+  afterSend(channelId: string): number {
+    const now = this.now();
+    const rows = this.rows<WatchRow>(
+      "SELECT DISTINCT w.* FROM watches w JOIN cursors c ON c.watch_id = w.id WHERE c.channel_id = ? AND w.ab_s > 0",
+      channelId,
+    );
+    for (const w of rows) {
+      this.sql.exec("UPDATE watches SET boost_s = ?, boost_until = ?, boost_notif = 1, next_check_at = MIN(next_check_at, ?) WHERE id = ?", w.ab_s, now + w.ab_for_s, now + w.ab_s, w.id);
+    }
+    return rows.length;
+  }
+
+  private applyExtras(id: number, input: WatchInput, existing: WatchRow | undefined): void {
+    const group = input.group === undefined ? (existing?.group_name ?? null) : input.group === null ? null : sanitizeGroup(input.group);
+    let abS = existing?.ab_s ?? 0;
+    if (input.after_send_check_minutes !== undefined) abS = input.after_send_check_minutes === 0 ? 0 : clampSeconds(input.after_send_check_minutes, 0, "after_send_check_minutes");
+    let abFor = existing?.ab_for_s || 1800;
+    if (input.after_send_for_minutes !== undefined) {
+      if (!Number.isFinite(input.after_send_for_minutes) || input.after_send_for_minutes < 5 || input.after_send_for_minutes > 1440) throw new NotifierError("after_send_for_minutes must be between 5 and 1440.");
+      abFor = Math.round(input.after_send_for_minutes * 60);
+    }
+    let tz = existing?.sch_tz ?? null;
+    let from = existing?.sch_from ?? 0;
+    let to = existing?.sch_to ?? 0;
+    let days = existing?.sch_days ?? 127;
+    let off = existing?.sch_off_s ?? 0;
+    if (input.active_hours !== undefined) {
+      if (input.active_hours === null) {
+        tz = null;
+        off = 0;
+      } else {
+        const h = input.active_hours;
+        if (!validTimeZone(h.timezone)) throw new NotifierError("timezone must be an IANA name such as Europe/Brussels or America/New_York.");
+        const f = parseClock(h.from);
+        const t = parseClock(h.to);
+        if (f === undefined || t === undefined) throw new NotifierError("from and to must be 24 hour times like 09:00.");
+        tz = h.timezone;
+        from = f;
+        to = t;
+        days = daysMask(h.days);
+        off = h.off_hours_check_minutes === undefined || h.off_hours_check_minutes === 0 ? 0 : clampSeconds(h.off_hours_check_minutes, 0, "off_hours_check_minutes");
+      }
+    }
+    let urgentMentions = existing?.urgent_mentions ?? 0;
+    let urgentUsers = existing?.urgent_users ?? "[]";
+    let urgentBurst = existing?.urgent_burst ?? 0;
+    if (input.urgent !== undefined) {
+      if (input.urgent === null) {
+        urgentMentions = 0;
+        urgentUsers = "[]";
+        urgentBurst = 0;
+      } else {
+        const u = input.urgent;
+        const ids = (u.user_ids ?? []).filter((x) => /^\d{17,20}$/.test(x));
+        if (ids.length !== (u.user_ids ?? []).length || ids.length > 20) throw new NotifierError("urgent.user_ids must be at most 20 Discord user ids.");
+        if (u.burst !== undefined && (!Number.isInteger(u.burst) || u.burst < 2 || u.burst > 200)) throw new NotifierError("urgent.burst must be between 2 and 200.");
+        urgentMentions = +(u.mentions ?? false);
+        urgentUsers = JSON.stringify(ids);
+        urgentBurst = u.burst ?? 0;
+      }
+    }
+    this.sql.exec(
+      `UPDATE watches SET group_name = ?, ab_s = ?, ab_for_s = ?, sch_tz = ?, sch_from = ?, sch_to = ?, sch_days = ?, sch_off_s = ?,
+         urgent_mentions = ?, urgent_users = ?, urgent_burst = ? WHERE id = ?`,
+      group, abS, abFor, tz, from, to, days, off, urgentMentions, urgentUsers, urgentBurst, id,
+    );
+  }
+
+  removeGroup(group: string): number {
+    const rows = this.rows<{ id: number }>("SELECT id FROM watches WHERE group_name = ?", sanitizeGroup(group));
+    for (const row of rows) this.removeWatch(row.id);
+    return rows.length;
   }
 
   removeWatch(id: number): boolean {
@@ -354,18 +484,16 @@ export class NotifierCore {
   }
 
   /** Snooze: while snoozed, activity is skipped (not saved up for later). Zero minutes ends it. */
-  snooze(minutes: number, id?: number): number {
+  snooze(minutes: number, id?: number, group?: string): number {
     if (!Number.isInteger(minutes) || minutes < 0 || minutes > 10_080) throw new NotifierError("minutes must be between 0 and 10080 (one week).");
+    if (id !== undefined && group !== undefined) throw new NotifierError("Give watch_id or group, not both.");
     const until = minutes === 0 ? 0 : this.now() + minutes * 60;
-    const where = id === undefined ? "" : "WHERE id = ?";
-    const bindings = id === undefined ? [] : [id];
-    if (id !== undefined && this.rows("SELECT id FROM watches WHERE id = ?", id).length === 0) throw new NotifierError(`No watch with id ${id}.`);
-    this.sql.exec(`UPDATE watches SET snoozed_until = ? ${where}`, until, ...bindings);
-    if (minutes > 0) {
-      const ids = this.rows<{ id: number }>(`SELECT id FROM watches ${where}`, ...bindings).map((w) => w.id);
-      for (const wid of ids) this.clearPending(wid);
+    const targets = id === undefined && group === undefined ? this.rows<WatchRow>("SELECT * FROM watches") : this.resolve(id, group);
+    for (const w of targets) {
+      this.sql.exec("UPDATE watches SET snoozed_until = ? WHERE id = ?", until, w.id);
+      if (minutes > 0) this.clearPending(w.id);
     }
-    return id === undefined ? this.rows("SELECT id FROM watches").length : 1;
+    return targets.length;
   }
 
   configure(options: { default_check_minutes?: number; daily_cap?: number; resume?: boolean }) {
@@ -493,6 +621,10 @@ export class NotifierCore {
     return this.rows<{ n: number }>("SELECT COUNT(*) AS n FROM fires WHERE ok = 1 AND at >= ?", today * 86400)[0]!.n;
   }
 
+  private window(w: WatchRow): Window | null {
+    return w.sch_tz ? { tz: w.sch_tz, from: w.sch_from, to: w.sch_to, days: w.sch_days } : null;
+  }
+
   private describe(w: WatchRow) {
     const now = this.now();
     return {
@@ -507,6 +639,13 @@ export class NotifierCore {
         boost: { check_every_minutes: w.boost_s / 60, until: iso(w.boost_until), ...(w.boost_notif && { or_until_next_notification: true }) },
       }),
       ...(w.expires_at > 0 && { removed_at: iso(w.expires_at) }),
+      ...(w.group_name && { group: w.group_name }),
+      ...(w.ab_s > 0 && { after_send: { check_every_minutes: w.ab_s / 60, for_minutes: w.ab_for_s / 60 } }),
+      ...(w.sch_tz && { active_hours: describeWindow(this.window(w)!, w.sch_off_s) }),
+      ...((w.urgent_mentions || w.urgent_burst > 0 || w.urgent_users !== "[]") && {
+        urgent: { ...(w.urgent_mentions && { mentions: true }), ...(w.urgent_users !== "[]" && { user_ids: safeArray(w.urgent_users) }), ...(w.urgent_burst > 0 && { burst: w.urgent_burst }) },
+      }),
+      ...(w.urgent && { urgent_pending: true }),
       mode: w.mode,
       ...(w.mode === "instant" ? { quiet_minutes: w.quiet_s / 60 } : { digest_every_minutes: w.digest_every_s / 60, next_digest: iso(w.digest_next_at) }),
       mentions_only: Boolean(w.mentions_only),
@@ -545,17 +684,10 @@ export class NotifierCore {
     if (due.length === 0 && ready.length === 0 && this.dueReminders(now).length === 0) return;
 
     const budget = { left: MAX_REQUESTS_PER_TICK };
-    let selfId = this.setting("self_id");
-    const ctx: CheckContext = { selfId, dms: undefined };
+    const ctx: CheckContext = { selfId: this.setting("self_id"), dms: undefined };
     for (const watch of due) {
       if (budget.left <= 0) break;
       try {
-        if (!selfId) {
-          budget.left--;
-          selfId = (await this.discord.getSelf()).id;
-          this.put("self_id", selfId);
-          ctx.selfId = selfId;
-        }
         await this.check(watch, ctx, budget);
         this.sql.exec("UPDATE watches SET note = NULL WHERE id = ? AND note LIKE 'Last check failed%'", watch.id);
       } catch (error) {
@@ -571,6 +703,19 @@ export class NotifierCore {
     const now = this.now();
     let leftover = false;
     let activity = 0;
+    const window = this.window(watch);
+    const outside = window !== null && !inWindow(window, now);
+    if (outside && watch.sch_off_s === 0) {
+      // Outside the active hours and set to pause: do not look at all until the window opens.
+      const open = nextOpen(window, now) ?? now + CEILING_S;
+      this.sql.exec("UPDATE watches SET next_check_at = ? WHERE id = ?", open, watch.id);
+      return;
+    }
+    if (!ctx.selfId) {
+      budget.left--;
+      ctx.selfId = (await this.discord.getSelf()).id;
+      this.put("self_id", ctx.selfId);
+    }
 
     const fetchChannel = async (cursor: CursorRow): Promise<void> => {
       if (budget.left <= 0) {
@@ -622,6 +767,8 @@ export class NotifierCore {
         count, firstAt, Math.floor(Date.parse(snowflakeTime(last!)) / 1000), watch.id,
       );
       watch = { ...watch, pend_count: watch.pend_count + count, pend_first_at: firstAt };
+      const hit = sorted.some((m) => matches(m, watch, ctx.selfId) && urgentMessage(m, watch, ctx.selfId));
+      if (hit || (watch.urgent_burst > 0 && watch.pend_count >= watch.urgent_burst)) this.sql.exec("UPDATE watches SET urgent = 1 WHERE id = ?", watch.id);
     };
 
     const cursors = () => this.rows<CursorRow>("SELECT * FROM cursors WHERE watch_id = ? AND blocked_until <= ?", watch.id, now);
@@ -669,8 +816,8 @@ export class NotifierCore {
 
     // Adaptive: halve the interval where messages arrived, grow it by half where nothing did.
     const boosted = watch.boost_s > 0 && watch.boost_until > now;
-    let interval = boosted ? watch.boost_s : watch.adaptive ? watch.current_s || watch.check_every_s : watch.check_every_s;
-    if (watch.adaptive && !boosted && !leftover) {
+    let interval = boosted ? watch.boost_s : outside ? watch.sch_off_s : watch.adaptive ? watch.current_s || watch.check_every_s : watch.check_every_s;
+    if (watch.adaptive && !boosted && !outside && !leftover) {
       interval = activity > 0 ? Math.round(interval / 2) : Math.round(interval * 1.5);
       interval = Math.min(watch.max_s, Math.max(watch.min_s, interval));
       this.sql.exec("UPDATE watches SET current_s = ? WHERE id = ?", interval, watch.id);
@@ -690,7 +837,7 @@ export class NotifierCore {
 
   private clearPending(watchId: number): void {
     this.sql.exec("UPDATE cursors SET pend_count = 0, pend_first_id = NULL, pend_last_id = NULL, authors = '{}' WHERE watch_id = ?", watchId);
-    this.sql.exec("UPDATE watches SET pend_count = 0, pend_first_at = 0, pend_last_at = 0 WHERE id = ?", watchId);
+    this.sql.exec("UPDATE watches SET pend_count = 0, pend_first_at = 0, pend_last_at = 0, urgent = 0 WHERE id = ?", watchId);
   }
 
   private async notify(): Promise<void> {
@@ -701,6 +848,13 @@ export class NotifierCore {
 
     for (const w of candidates) {
       const firesToday = w.fires_day === today ? w.fires_today : 0;
+      // Urgent activity skips the quiet period, digest timing, active hours and the per-watch cap (never the global cap, a snooze or a pause).
+      if (w.urgent && w.pend_count > 0) {
+        included.push(w);
+        continue;
+      }
+      const window = this.window(w);
+      if (window && !inWindow(window, now)) continue;
       if (w.mode === "digest") {
         if (w.digest_next_at === 0 || w.digest_next_at > now) continue;
         if (w.pend_count === 0) {
@@ -788,7 +942,7 @@ export class NotifierCore {
     if (reminders.length > 0 && watches.length > 0) lines.push("");
     for (const w of watches) {
       const where = w.kind === "dm" ? `DM with ${w.label}` : w.kind === "server" ? `server ${w.label}` : `channel ${w.label}`;
-      lines.push(`${where} (${w.mode === "digest" ? "digest" : "instant"}, watch ${w.id}): ${w.pend_count} new message${w.pend_count === 1 ? "" : "s"}`);
+      lines.push(`${w.urgent ? "URGENT: " : ""}${where} (${w.mode === "digest" ? "digest" : "instant"}, watch ${w.id}${w.group_name ? `, group ${w.group_name}` : ""}): ${w.pend_count} new message${w.pend_count === 1 ? "" : "s"}`);
       for (const c of this.rows<CursorRow>("SELECT * FROM cursors WHERE watch_id = ? AND pend_count > 0", w.id)) {
         const who = Object.entries(safeJson(c.authors)).map(([name, n]) => `${name} ${n}`).join(", ");
         lines.push(`  - channel ${c.name} id ${c.channel_id}: ${c.pend_count} new from ${who}; read with after=${before(c.pend_first_id)}`);
@@ -810,14 +964,36 @@ function before(id: string | null): string {
   return id ? String(BigInt(id) - 1n) : "0";
 }
 
+function isMention(message: Message, selfId: string): boolean {
+  return Boolean(message.mentions?.some((u) => u.id === selfId) || message.referenced_message?.author?.id === selfId);
+}
+
 function matches(message: Message, watch: WatchRow, selfId: string): boolean {
   if (message.author?.id === selfId) return false;
   if (watch.ignore_bots && (message.author?.bot || message.webhook_id)) return false;
-  if (watch.mentions_only && watch.kind !== "dm") {
-    const mentioned = message.mentions?.some((u) => u.id === selfId) || message.referenced_message?.author?.id === selfId;
-    if (!mentioned) return false;
-  }
+  if (watch.mentions_only && watch.kind !== "dm" && !isMention(message, selfId)) return false;
   return true;
+}
+
+/** Why a message is urgent for this watch, if it is. Direct messages are not "mentions": every one is addressed to you. */
+function urgentMessage(message: Message, watch: WatchRow, selfId: string): boolean {
+  if (watch.urgent_mentions && watch.kind !== "dm" && isMention(message, selfId)) return true;
+  return watch.urgent_users !== "[]" && safeArray(watch.urgent_users).includes(message.author?.id);
+}
+
+export function sanitizeGroup(value: string): string {
+  const cleaned = sanitizeName(value, "");
+  if (!cleaned) throw new NotifierError("A group name needs letters or numbers (up to 32 characters of A-Z a-z 0-9 _ . - and spaces).");
+  return cleaned;
+}
+
+function safeArray(value: string): string[] {
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 /** One line of plain text for the routine prompt: control characters and line breaks removed, length capped. */
