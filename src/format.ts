@@ -1,6 +1,6 @@
 // Pure helpers: message shaping, expected-text checks, emoji encoding.
 
-import { isDiscordMediaUrl, type Attachment, type Channel, type Embed, type Message, type User } from "./discord";
+import { isDiscordMediaUrl, type Attachment, type Channel, type Component, type Embed, type Message, type User } from "./discord";
 
 const MAX_ATTACHMENTS = 10;
 
@@ -15,6 +15,22 @@ export interface FormattedMessage {
   attachments?: string[];
   embed_images?: string[];
   embeds?: FormattedEmbed[];
+  components?: FormattedComponent[];
+}
+
+export interface FormattedComponent {
+  kind: "button" | "select";
+  label?: string;
+  style?: string;
+  select_type?: string;
+  custom_id?: string;
+  url?: string;
+  placeholder?: string;
+  min_values?: number;
+  max_values?: number;
+  options?: { label: string; value: string; description?: string }[];
+  more_options?: number;
+  disabled?: true;
 }
 
 export interface FormattedEmbed {
@@ -81,7 +97,58 @@ export function formatMessage(message: Message, maxContent: number): FormattedMe
   if (embedImages.length) out.embed_images = embedImages;
   const embeds = formatEmbeds(message.embeds, maxContent);
   if (embeds) out.embeds = embeds;
+  const components = formatComponents(message.components, maxContent >= 4000);
+  if (components) out.components = components;
   return out;
+}
+
+const BUTTON_STYLES: Record<number, string> = { 1: "primary", 2: "secondary", 3: "success", 4: "danger", 5: "link", 6: "premium" };
+const SELECT_TYPES: Record<number, string> = { 3: "string", 5: "user", 6: "role", 7: "mentionable", 8: "channel" };
+const INTERACTIVE = new Set([2, 3, 5, 6, 7, 8]);
+
+/** Every button and select menu in a message, including ones nested in layout containers. */
+export function interactiveComponents(components: Component[] | undefined): Component[] {
+  const found: Component[] = [];
+  const walk = (c: Component) => {
+    if (INTERACTIVE.has(c.type)) found.push(c);
+    if (c.accessory) walk(c.accessory);
+    for (const child of c.components ?? []) walk(child);
+  };
+  for (const c of components ?? []) walk(c);
+  return found;
+}
+
+function formatComponents(components: Component[] | undefined, full: boolean): FormattedComponent[] | undefined {
+  const items = interactiveComponents(components).map((c): FormattedComponent => {
+    if (c.type === 2) {
+      return {
+        kind: "button",
+        ...((c.label ?? c.emoji?.name) && { label: c.label ?? c.emoji?.name ?? "" }),
+        style: BUTTON_STYLES[c.style ?? 0] ?? "unknown",
+        ...(c.custom_id && { custom_id: c.custom_id }),
+        ...(c.url && { url: c.url }),
+        ...(c.disabled && { disabled: true as const }),
+      };
+    }
+    const maxOptions = full ? 25 : 10;
+    const options = c.options?.slice(0, maxOptions).map((o) => ({
+      label: truncate(o.label, 100),
+      value: o.value,
+      ...(o.description && { description: truncate(o.description, 100) }),
+    }));
+    return {
+      kind: "select",
+      select_type: SELECT_TYPES[c.type] ?? "unknown",
+      ...(c.custom_id && { custom_id: c.custom_id }),
+      ...(c.placeholder && { placeholder: truncate(c.placeholder, 150) }),
+      ...(c.min_values !== undefined && c.min_values !== 1 && { min_values: c.min_values }),
+      ...(c.max_values !== undefined && c.max_values !== 1 && { max_values: c.max_values }),
+      ...(options && { options }),
+      ...(c.options && c.options.length > maxOptions && { more_options: c.options.length - maxOptions }),
+      ...(c.disabled && { disabled: true as const }),
+    };
+  });
+  return items.length ? items : undefined;
 }
 
 /**

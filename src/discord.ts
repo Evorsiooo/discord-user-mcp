@@ -47,10 +47,30 @@ export interface Embed {
   thumbnail?: EmbedMedia;
 }
 
+export interface Component {
+  type: number;
+  custom_id?: string;
+  style?: number;
+  label?: string;
+  url?: string;
+  disabled?: boolean;
+  emoji?: { name?: string | null };
+  placeholder?: string;
+  min_values?: number;
+  max_values?: number;
+  options?: { label: string; value: string; description?: string; default?: boolean }[];
+  components?: Component[];
+  accessory?: Component;
+}
+
 export interface Message {
   id: string;
   channel_id: string;
   type?: number;
+  flags?: number;
+  application_id?: string;
+  webhook_id?: string;
+  components?: Component[];
   author: User;
   content: string;
   timestamp: string;
@@ -210,16 +230,56 @@ export class DiscordClient {
     return this.request<Channel[]>("GET", `/guilds/${guildId}/channels`);
   }
 
+  wait(ms: number): Promise<void> {
+    return this.sleep(ms);
+  }
+
+  /**
+   * Press a button or pick from a select menu on a bot's message. Discord
+   * answers 204 and the bot responds on its own; whatever it posts publicly
+   * can be read back afterwards. Private (ephemeral) replies and pop-up forms
+   * go to the account's live gateway session, which this server does not hold.
+   */
+  async sendComponentInteraction(
+    channel: Channel,
+    message: Message,
+    action: { componentType: number; customId: string; values?: string[] },
+  ): Promise<void> {
+    const session = crypto.getRandomValues(new Uint8Array(16));
+    await this.request<void>("POST", "/interactions", {
+      body: {
+        type: 3,
+        nonce: makeNonce(),
+        ...(channel.guild_id && { guild_id: channel.guild_id }),
+        channel_id: channel.id,
+        message_id: message.id,
+        message_flags: message.flags ?? 0,
+        application_id: message.application_id ?? message.author.id,
+        session_id: [...session].map((b) => b.toString(16).padStart(2, "0")).join(""),
+        data: {
+          component_type: action.componentType,
+          custom_id: action.customId,
+          ...(action.values && { values: action.values }),
+        },
+      },
+    });
+  }
+
   getChannel(channelId: string): Promise<Channel> {
     return this.request<Channel>("GET", `/channels/${channelId}`);
   }
 
   /**
-   * Threads (forum posts) of a forum or media channel, most recently active
-   * first, archived ones included. This is the search endpoint the official
-   * client uses; if Discord refuses it, fall back to the guild's active threads.
+   * Threads of a channel (forum posts, or threads started in a text channel),
+   * most recently active first, active and archived together. This is the
+   * search endpoint the official client uses. If Discord refuses it, fall
+   * back to the guild's active threads plus the channel's archived list
+   * (first page only).
    */
-  async searchThreads(channel: Channel, options: { limit: number; offset: number }): Promise<ThreadSearchResult> {
+  async searchThreads(
+    channel: Channel,
+    options: { limit: number; offset: number; archivedOnly?: boolean },
+  ): Promise<ThreadSearchResult> {
     try {
       const result = await this.request<{
         threads?: Channel[];
@@ -227,7 +287,14 @@ export class DiscordClient {
         has_more?: boolean;
         total_results?: number;
       }>("GET", `/channels/${channel.id}/threads/search`, {
-        query: { sort_by: "last_message_time", sort_order: "desc", limit: options.limit, offset: options.offset, tag_setting: "match_some" },
+        query: {
+          sort_by: "last_message_time",
+          sort_order: "desc",
+          limit: options.limit,
+          offset: options.offset,
+          tag_setting: "match_some",
+          archived: options.archivedOnly ? "true" : undefined,
+        },
       });
       return {
         threads: result.threads ?? [],
@@ -237,11 +304,22 @@ export class DiscordClient {
       };
     } catch (error) {
       if (!(error instanceof DiscordError) || ![401, 403, 404, 405].includes(error.status ?? 0) || !channel.guild_id) throw error;
-      const active = await this.request<{ threads?: Channel[] }>("GET", `/guilds/${channel.guild_id}/threads/active`);
-      const threads = (active.threads ?? [])
-        .filter((t) => t.parent_id === channel.id)
-        .sort((a, b) => (BigInt(b.last_message_id ?? b.id) > BigInt(a.last_message_id ?? a.id) ? 1 : -1));
-      return { threads: threads.slice(options.offset, options.offset + options.limit), firstMessages: [], hasMore: threads.length > options.offset + options.limit };
+      if (options.offset > 0) return { threads: [], firstMessages: [], hasMore: false };
+      const found = new Map<string, Channel>();
+      if (!options.archivedOnly) {
+        const active = await this.request<{ threads?: Channel[] }>("GET", `/guilds/${channel.guild_id}/threads/active`);
+        for (const t of active.threads ?? []) if (t.parent_id === channel.id) found.set(t.id, t);
+      }
+      const archived = await this.request<{ threads?: Channel[]; has_more?: boolean }>("GET", `/channels/${channel.id}/threads/archived/public`, {
+        query: { limit: Math.min(options.limit, 100) },
+      }).catch(() => ({ threads: [] as Channel[], has_more: false }));
+      for (const t of archived.threads ?? []) found.set(t.id, t);
+      const threads = [...found.values()].sort((a, b) => (BigInt(b.last_message_id ?? b.id) > BigInt(a.last_message_id ?? a.id) ? 1 : -1));
+      return {
+        threads: threads.slice(0, options.limit),
+        firstMessages: [],
+        hasMore: threads.length > options.limit || (archived.has_more ?? false),
+      };
     }
   }
 
@@ -279,7 +357,7 @@ export class DiscordClient {
     return this.request<Channel[]>("GET", "/users/@me/channels");
   }
 
-  listMessages(channelId: string, query: { limit: number; before?: string; around?: string }): Promise<Message[]> {
+  listMessages(channelId: string, query: { limit: number; before?: string; after?: string; around?: string }): Promise<Message[]> {
     return this.request<Message[]>("GET", `/channels/${channelId}/messages`, { query });
   }
 

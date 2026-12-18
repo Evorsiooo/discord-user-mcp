@@ -13,11 +13,13 @@ A small remote MCP server on Cloudflare Workers that lets Claude read and act on
 | --- | --- | --- |
 | `list_guilds` | read-only | Servers the account is in (id, name). |
 | `list_channels` | read-only | `guild_id` → text, announcement, forum and media channels (id, name, type, category). |
-| `list_threads` | read-only | `channel_id` of a forum or media channel → its posts, most recently active first, archived included (thread id, name, tags, activity times, message count, first-post preview). Optional `limit` (25, max 100) and `offset`. |
+| `list_threads` | read-only | `channel_id` of a forum, media, text or announcement channel → its threads (forum posts, or threads started from messages), active and archived together, most recently active first (thread id, name, tags, activity times, message count, archived flag, first-message preview). Optional `archived_only`, `limit` (25, max 100) and `offset`. |
 | `list_dms` | read-only | DM and group DM channels, most recent first (channel id, recipients, last message id). Optional `limit` (default 50). |
 | `read_messages` | read-only | `channel_id`, optional `limit` (25, max 100), optional `before`. Returns oldest → newest, with embed text (bot and webhook posts) included. Text over 700 chars is truncated. |
 | `get_message` | read-only | One message, full text and full embeds. |
 | `view_image` | read-only | `channel_id`, `message_id`, optional `index`. Returns a message's image (attachment or link-preview image) as an MCP image, so Claude can see it. Images over ~3.5 MB are downscaled through Discord's media proxy. |
+| `click_button` | write | Presses a button on a bot's message. Needs `expected_author` (the bot's name) and `button` (its label or custom_id). Reports whether the message changed and any new public messages. |
+| `select_option` | write | Chooses option(s) in a bot's select menu. Needs `expected_author`, `select` (custom_id or placeholder) and `values`. |
 | `send_message` | write | `channel_id`, `content` (≤ 2000), optional `reply_to`. Works for DM channel ids. |
 | `edit_message` | write | Requires `expected_old_text_start`. Refused if it doesn't match the current text. |
 | `delete_message` | write, destructive | Requires `expected_author` and `expected_text_start`. Refused if either doesn't match. |
@@ -26,6 +28,8 @@ A small remote MCP server on Cloudflare Workers that lets Claude read and act on
 The expected-text checks ignore whitespace differences and a trailing `...`. They need at least the first 15 characters, or the whole text if it is shorter. For a message with no text, pass an empty string.
 
 Forum posts: a post is a thread, so `read_messages` works on its `thread_id` (the first message is the post itself). Calling `read_messages` on the forum channel itself fails with a hint to use `list_threads`.
+
+Buttons and menus: `read_messages` and `get_message` list a bot message's buttons and select menus as `components` (label, style, custom_id, options). `click_button` and `select_option` act on them. Both are marked as write and destructive, since a bot button can do anything, and both check the bot's name first so your approval prompt shows what is being pressed. Link buttons just return their URL. Private (ephemeral) replies and pop-up forms (modals) are sent by Discord only to a live gateway session, which this stateless server does not hold, so they are not visible and modals cannot be filled in yet.
 
 Embeds: bot, webhook and link-preview posts keep their text in embeds. `read_messages` and `get_message` return each embed's author, title, link, description, fields, footer and timestamp as `embeds`. Embeds with no text, such as bare image previews, are skipped there; their pictures are in `embed_images`. Lists cap each embed at 700 characters and 10 fields; `get_message` returns up to 4000 characters and 25 fields.
 
@@ -64,7 +68,7 @@ Check it with curl. The first command should print `401`:
 curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8787/mcp
 ```
 
-With the right header, the second command should list eleven tools:
+With the right header, the second command should list thirteen tools:
 
 ```sh
 SECRET=$(grep ^SERVER_SECRET= .dev.vars | cut -d= -f2-)
@@ -127,6 +131,7 @@ This deletes the Worker and its secrets. Then remove the connector in Claude, an
 ## Unverified against the live API
 
 - `list_threads` uses `GET /channels/{id}/threads/search`, the endpoint the official client uses. If Discord refuses it, the server falls back to the guild's active threads (archived posts are then missing).
+- `click_button` and `select_option` post to `POST /interactions` with a random `session_id`, no gateway session. Discord may refuse that for a user account; if so the error is returned as it is.
 - `view_image` downscales large images by switching to `media.discordapp.net` with `width`, `height` and `format` parameters.
 
 Discord's docs cover bots only. These behaviors were built from the bot docs and could not be checked against a real user account during development:
