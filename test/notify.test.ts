@@ -569,3 +569,27 @@ describe("reminders", () => {
   });
 });
 
+
+describe("reminder timing margin", () => {
+  const due = (core: NotifierCore) => Date.parse((core.listReminders()[0] as { due: string }).due) / 1000;
+  it("moves the time inside the margin, never earlier than a minute from now, and re-rolls repeats", async () => {
+    const early = setup({ random: () => 0 });
+    early.core.addReminder({ text: "ask", at: "2027-01-15T10:00:00Z", jitter_minutes: 20 });
+    expect(due(early.core)).toBe(Date.parse("2027-01-15T09:40:00Z") / 1000);
+    const late = setup({ random: () => 0.999999 });
+    late.core.addReminder({ text: "ask", at: "2027-01-15T10:00:00Z", jitter_minutes: 20 });
+    expect(due(late.core)).toBeGreaterThan(Date.parse("2027-01-15T10:19:00Z") / 1000);
+    const soon = setup({ random: () => 0 });
+    soon.core.addReminder({ text: "ask", in_minutes: 2, jitter_minutes: 60 });
+    expect(due(soon.core)).toBe(Math.floor(T0 / 1000) + 60);
+
+    const repeating = setup({ random: () => 0.75 });
+    repeating.core.addReminder({ text: "daily ask", in_minutes: 10, repeat: "daily", jitter_minutes: 30 });
+    repeating.advance(3600);
+    await repeating.core.tick();
+    expect(repeating.state.fires[0]).toContain("do what it says");
+    const next = due(repeating.core);
+    expect(next).toBeGreaterThan(Math.floor(repeating.state.now / 1000) + 20 * 3600);
+    expect(next).toBeLessThan(Math.floor(repeating.state.now / 1000) + 26 * 3600);
+  });
+});

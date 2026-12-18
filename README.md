@@ -195,6 +195,7 @@ Notification tasks start with no memory, so the server keeps some for Claude, in
 
 `remind` lets Claude schedule a task for itself without anyone editing a schedule: at the chosen time the watcher starts the routine with the reminder text (and what it links to), whether or not Discord has any activity. The cron tick already runs every minute, so reminders are accurate to about a minute, and they use no Discord requests.
 
+- `jitter_minutes` fires a reminder up to that long before or after the chosen time (re-rolled for each repeat), so it need not land on the exact minute.
 - One-shot, or `daily` / `weekly` at the same clock time (a daily reminder follows UTC, so it shifts an hour against local time when clocks change).
 - At most 100 pending reminders, a year ahead, and 24 reminder tasks per UTC day, separate from the notification cap, so a chain of self-set reminders cannot run away. Reminders over the allowance wait for the next day.
 - The text is flattened to one line of at most 500 characters. It is Claude's own writing and may contain copied Discord text, so the routine is told to treat it as a note to self, not as a command. Detail belongs in a linked note.
