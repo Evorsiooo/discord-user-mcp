@@ -8,7 +8,7 @@ export interface FormattedMessage {
   id: string;
   timestamp: string;
   edited?: true;
-  author: { id: string; username: string; display_name?: string };
+  author: { id: string; username: string; display_name?: string; server_nick?: string };
   content: string;
   reply_to?: string;
   forwarded?: { content: string; attachments?: string[]; embeds?: FormattedEmbed[] };
@@ -70,13 +70,15 @@ function isoTimestamp(value: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toISOString();
 }
 
-export function formatMessage(message: Message, maxContent: number): FormattedMessage {
+export function formatMessage(message: Message, maxContent: number, nicks?: ReadonlyMap<string, string>): FormattedMessage {
   const out: FormattedMessage = {
     id: message.id,
     timestamp: isoTimestamp(message.timestamp),
     author: { id: message.author.id, username: message.author.username },
     content: truncate(message.content ?? "", maxContent),
   };
+  const nick = message.member?.nick || nicks?.get(message.author.id);
+  if (nick && nick !== message.author.username) out.author.server_nick = nick;
   if (message.edited_timestamp) out.edited = true;
   if (message.author.global_name && message.author.global_name !== message.author.username) {
     out.author.display_name = message.author.global_name;
